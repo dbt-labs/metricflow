@@ -151,6 +151,8 @@ from metricflow_semantic_interfaces.validations.unique_valid_name import MetricF
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_MAX_CACHED_OUTPUT_DATA_SETS = 1000
+
 
 class DataflowNodeToSqlSubqueryVisitor(DataflowPlanNodeVisitor[SqlDataSet]):
     """Generates a SQL query plan by converting a node's parents to sub-queries.
@@ -163,8 +165,8 @@ class DataflowNodeToSqlSubqueryVisitor(DataflowPlanNodeVisitor[SqlDataSet]):
         column_association_resolver: ColumnAssociationResolver,
         semantic_manifest_lookup: SemanticManifestLookup,
         output_column_orderer: Optional[OutputColumnOrderer] = None,
-        _node_to_output_data_set: Optional[Dict[DataflowPlanNode, SqlDataSet]] = None,
-        max_cached_output_data_sets: int = 1000,
+        _retained_output_data_set_cache: Optional[Dict[DataflowPlanNode, SqlDataSet]] = None,
+        max_cached_output_data_sets: int = DEFAULT_MAX_CACHED_OUTPUT_DATA_SETS,
     ) -> None:
         """Initializer.
 
@@ -173,7 +175,7 @@ class DataflowNodeToSqlSubqueryVisitor(DataflowPlanNodeVisitor[SqlDataSet]):
             queries.
             semantic_manifest_lookup: Self-explanatory.
             output_column_orderer: Controls the order of output columns.
-            _node_to_output_data_set: Previously pinned data sets to retain when copying the visitor.
+            _retained_output_data_set_cache: Previously pinned data sets to retain when copying the visitor.
             max_cached_output_data_sets: Maximum number of data sets in the LRU cache. Must be positive.
         """
         if max_cached_output_data_sets < 1:
@@ -190,9 +192,11 @@ class DataflowNodeToSqlSubqueryVisitor(DataflowPlanNodeVisitor[SqlDataSet]):
         self._custom_granularity_time_spine_sources = TimeSpineSource.build_custom_time_spine_sources(
             tuple(self._time_spine_sources.values())
         )
-        self._pinned_output_data_sets: Dict[DataflowPlanNode, SqlDataSet] = dict(_node_to_output_data_set or {})
+        self._retained_output_data_set_cache: Dict[DataflowPlanNode, SqlDataSet] = dict(
+            _retained_output_data_set_cache or {}
+        )
         self._max_cached_output_data_sets = max_cached_output_data_sets
-        self._output_data_set_cache = LruCache[DataflowPlanNode, SqlDataSet](max_cached_output_data_sets)
+        self._lru_output_data_set_cache = LruCache[DataflowPlanNode, SqlDataSet](max_cached_output_data_sets)
         self._output_column_orderer = output_column_orderer
 
     def _next_unique_table_alias(self) -> str:
@@ -205,23 +209,23 @@ class DataflowNodeToSqlSubqueryVisitor(DataflowPlanNodeVisitor[SqlDataSet]):
 
     def get_output_data_set(self, node: DataflowPlanNode) -> SqlDataSet:
         """Resolve the output data set, copying the SQL node on a cache hit."""
-        cached = self._pinned_output_data_sets.get(node)
+        cached = self._retained_output_data_set_cache.get(node)
         if cached is None:
-            cached = self._output_data_set_cache.get(node)
+            cached = self._lru_output_data_set_cache.get(node)
         if cached is not None:
             return cached.with_copied_sql_node()
 
         result = node.accept(self)
-        self._output_data_set_cache.set(node, result)
+        self._lru_output_data_set_cache.set(node, result)
         return result
 
     def cache_output_data_sets(self, nodes: Sequence[DataflowPlanNode]) -> None:
         """Pin the output of the given nodes for the lifetime of this visitor."""
         with ExecutionTimer(f"cache_output_data_sets for {len(nodes)} nodes", duration_warning_threshold=5.0):
             for node in nodes:
-                if node not in self._pinned_output_data_sets:
-                    cached = self._output_data_set_cache.get(node)
-                    self._pinned_output_data_sets[node] = cached if cached is not None else node.accept(self)
+                if node not in self._retained_output_data_set_cache:
+                    cached = self._lru_output_data_set_cache.get(node)
+                    self._retained_output_data_set_cache[node] = cached if cached is not None else node.accept(self)
 
     def copy(self) -> DataflowNodeToSqlSubqueryVisitor:
         """Copy the pinned data sets and cache limit, starting with an empty LRU."""
@@ -229,7 +233,7 @@ class DataflowNodeToSqlSubqueryVisitor(DataflowPlanNodeVisitor[SqlDataSet]):
             column_association_resolver=self._column_association_resolver,
             semantic_manifest_lookup=self._semantic_manifest_lookup,
             output_column_orderer=self._output_column_orderer,
-            _node_to_output_data_set=self._pinned_output_data_sets,
+            _retained_output_data_set_cache=self._retained_output_data_set_cache,
             max_cached_output_data_sets=self._max_cached_output_data_sets,
         )
 

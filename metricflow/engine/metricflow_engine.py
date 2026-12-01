@@ -63,7 +63,10 @@ from metricflow.execution.dataflow_to_execution import (
 from metricflow.execution.execution_plan import ExecutionPlan, SqlStatement
 from metricflow.execution.executor import SequentialPlanExecutor
 from metricflow.plan_conversion.to_sql_plan.dataflow_to_sql import DataflowToSqlPlanConverter
-from metricflow.plan_conversion.to_sql_plan.dataflow_to_subquery import DataflowNodeToSqlSubqueryVisitor
+from metricflow.plan_conversion.to_sql_plan.dataflow_to_subquery import (
+    DEFAULT_MAX_CACHED_OUTPUT_DATA_SETS,
+    DataflowNodeToSqlSubqueryVisitor,
+)
 from metricflow.plan_conversion.to_sql_plan.output_column_orderer import (
     InputOrderPreservingOrderer,
     LegacyTypeGroupedOrderer,
@@ -446,11 +449,16 @@ class MetricFlowEngine(AbstractMetricFlowEngine):
         query_parser: Optional[MetricFlowQueryParser] = None,
         column_association_resolver: Optional[ColumnAssociationResolver] = None,
         consistent_id_enumeration: Optional[bool] = True,
+        *,
+        max_cached_output_data_sets: int = DEFAULT_MAX_CACHED_OUTPUT_DATA_SETS,
     ) -> None:
         """Initializer for MetricFlowEngine.
 
         consistent_id_enumeration can be set to True to reset the numbering of sequentially generated IDs on each query. This
         will help generate consistent SQL between queries as aliases will be the same.
+
+        max_cached_output_data_sets sets the positive capacity of the plan builder's output data set LRU.
+        Retained source data sets are outside this limit.
 
         For direct calls to construct MetricFlowEngine, do not pass the following parameters,
         - time_source
@@ -497,6 +505,7 @@ class MetricFlowEngine(AbstractMetricFlowEngine):
         node_output_resolver = DataflowNodeToSqlSubqueryVisitor(
             column_association_resolver=self._column_association_resolver,
             semantic_manifest_lookup=self._semantic_manifest_lookup,
+            max_cached_output_data_sets=max_cached_output_data_sets,
         )
         node_output_resolver.cache_output_data_sets(source_node_set.all_nodes)
 

@@ -12,9 +12,7 @@ from metricflow_semantics.model.semantic_manifest_lookup import SemanticManifest
 from metricflow_semantics.test_helpers.config_helpers import MetricFlowTestConfiguration
 from metricflow_semantics.toolkit.mf_logging.pretty_print import PrettyFormatDictOption, mf_pformat_dict
 
-from metricflow.engine import metricflow_engine
 from metricflow.engine.metricflow_engine import MetricFlowEngine, MetricFlowExplainResult, MetricFlowQueryRequest
-from metricflow.plan_conversion.to_sql_plan.dataflow_to_subquery import DataflowNodeToSqlSubqueryVisitor
 from metricflow.protocols.sql_client import SqlClient
 from metricflow.sql.optimizer.optimization_levels import SqlOptimizationLevel
 from tests_metricflow.fixtures.manifest_fixtures import MetricFlowEngineTestFixture, SemanticManifestSetup
@@ -47,22 +45,6 @@ def test_concurrent_explain_consistency(
             assert result == results[0], "Expected only one unique result / results to be the same"
 
 
-def _engine_with_small_output_cache(
-    semantic_manifest_lookup: SemanticManifestLookup,
-    sql_client: SqlClient,
-    monkeypatch: pytest.MonkeyPatch,
-    cache_limit: int,
-) -> MetricFlowEngine:
-    """Configure the visitor used by the engine's plan builder."""
-    with monkeypatch.context() as patch:
-        patch.setattr(
-            metricflow_engine,
-            "DataflowNodeToSqlSubqueryVisitor",
-            partial(DataflowNodeToSqlSubqueryVisitor, max_cached_output_data_sets=cache_limit),
-        )
-        return MetricFlowEngine(semantic_manifest_lookup=semantic_manifest_lookup, sql_client=sql_client)
-
-
 def _explain_bookings_for_day(engine: MetricFlowEngine, day_offset: int) -> str:
     day = datetime(2020, 1, 1) + timedelta(days=day_offset)
     result = engine.explain(
@@ -78,33 +60,37 @@ def _explain_bookings_for_day(engine: MetricFlowEngine, day_offset: int) -> str:
 def test_explain_output_data_set_cache_is_bounded(
     simple_semantic_manifest_lookup: SemanticManifestLookup,
     sql_client: SqlClient,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Distinct queries fill the LRU without evicting any source nodes."""
     cache_limit = 10
-    engine = _engine_with_small_output_cache(simple_semantic_manifest_lookup, sql_client, monkeypatch, cache_limit)
+    engine = MetricFlowEngine(
+        semantic_manifest_lookup=simple_semantic_manifest_lookup,
+        sql_client=sql_client,
+        max_cached_output_data_sets=cache_limit,
+    )
     builder = engine._dataflow_plan_builder
     resolver = builder._node_data_set_resolver
-    pinned = dict(resolver._pinned_output_data_sets)
-    assert pinned.keys() == set(builder._source_node_set.all_nodes)
+    retained = dict(resolver._retained_output_data_set_cache)
+    assert retained.keys() == set(builder._source_node_set.all_nodes)
 
     for day_offset in range(3 * cache_limit):
         _explain_bookings_for_day(engine, day_offset)
-        assert len(resolver._output_data_set_cache._cache_dict) <= cache_limit
+        assert len(resolver._lru_output_data_set_cache._cache_dict) <= cache_limit
 
-    assert len(resolver._output_data_set_cache._cache_dict) == cache_limit
-    assert resolver._pinned_output_data_sets == pinned
+    assert len(resolver._lru_output_data_set_cache._cache_dict) == cache_limit
+    assert resolver._retained_output_data_set_cache == retained
 
 
 def test_explain_sql_with_output_data_set_eviction(
     simple_semantic_manifest_lookup: SemanticManifestLookup,
     sql_client: SqlClient,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A one-entry cache produces the same SQL as the default under concurrent eviction."""
     default_engine = MetricFlowEngine(semantic_manifest_lookup=simple_semantic_manifest_lookup, sql_client=sql_client)
-    small_cache_engine = _engine_with_small_output_cache(
-        simple_semantic_manifest_lookup, sql_client, monkeypatch, cache_limit=1
+    small_cache_engine = MetricFlowEngine(
+        semantic_manifest_lookup=simple_semantic_manifest_lookup,
+        sql_client=sql_client,
+        max_cached_output_data_sets=1,
     )
     day_offsets = range(20)
     expected = [_explain_bookings_for_day(default_engine, day_offset) for day_offset in day_offsets]
