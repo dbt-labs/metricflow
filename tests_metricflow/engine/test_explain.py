@@ -2,14 +2,18 @@ from __future__ import annotations
 
 import logging
 from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import datetime, timedelta
+from functools import partial
 from typing import Mapping, Sequence
 
 import pytest
 from _pytest.fixtures import FixtureRequest
+from metricflow_semantics.model.semantic_manifest_lookup import SemanticManifestLookup
 from metricflow_semantics.test_helpers.config_helpers import MetricFlowTestConfiguration
 from metricflow_semantics.toolkit.mf_logging.pretty_print import PrettyFormatDictOption, mf_pformat_dict
 
 from metricflow.engine.metricflow_engine import MetricFlowEngine, MetricFlowExplainResult, MetricFlowQueryRequest
+from metricflow.protocols.sql_client import SqlClient
 from metricflow.sql.optimizer.optimization_levels import SqlOptimizationLevel
 from tests_metricflow.fixtures.manifest_fixtures import MetricFlowEngineTestFixture, SemanticManifestSetup
 from tests_metricflow.snapshot_utils import assert_str_snapshot_equal
@@ -39,6 +43,62 @@ def test_concurrent_explain_consistency(
         results = [future.result() for future in futures]
         for result in results:
             assert result == results[0], "Expected only one unique result / results to be the same"
+
+
+def _explain_bookings_for_day(engine: MetricFlowEngine, day_offset: int) -> str:
+    day = datetime(2020, 1, 1) + timedelta(days=day_offset)
+    result = engine.explain(
+        MetricFlowQueryRequest.create(
+            metric_names=("bookings",),
+            time_constraint_start=day,
+            time_constraint_end=day,
+        )
+    )
+    return result.sql_statement.sql
+
+
+def test_explain_output_data_set_cache_is_bounded(
+    simple_semantic_manifest_lookup: SemanticManifestLookup,
+    sql_client: SqlClient,
+) -> None:
+    """Distinct queries fill the LRU without evicting any source nodes."""
+    cache_limit = 10
+    engine = MetricFlowEngine(
+        semantic_manifest_lookup=simple_semantic_manifest_lookup,
+        sql_client=sql_client,
+        max_cached_output_data_sets=cache_limit,
+    )
+    builder = engine._dataflow_plan_builder
+    resolver = builder._node_data_set_resolver
+    retained = dict(resolver._retained_output_data_set_cache)
+    assert retained.keys() == set(builder._source_node_set.all_nodes)
+
+    for day_offset in range(3 * cache_limit):
+        _explain_bookings_for_day(engine, day_offset)
+        assert len(resolver._lru_output_data_set_cache._cache_dict) <= cache_limit
+
+    assert len(resolver._lru_output_data_set_cache._cache_dict) == cache_limit
+    assert resolver._retained_output_data_set_cache == retained
+
+
+def test_explain_sql_with_output_data_set_eviction(
+    simple_semantic_manifest_lookup: SemanticManifestLookup,
+    sql_client: SqlClient,
+) -> None:
+    """A one-entry cache produces the same SQL as the default under concurrent eviction."""
+    default_engine = MetricFlowEngine(semantic_manifest_lookup=simple_semantic_manifest_lookup, sql_client=sql_client)
+    small_cache_engine = MetricFlowEngine(
+        semantic_manifest_lookup=simple_semantic_manifest_lookup,
+        sql_client=sql_client,
+        max_cached_output_data_sets=1,
+    )
+    day_offsets = range(20)
+    expected = [_explain_bookings_for_day(default_engine, day_offset) for day_offset in day_offsets]
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        actual = list(executor.map(partial(_explain_bookings_for_day, small_cache_engine), day_offsets))
+
+    assert actual == expected
 
 
 @pytest.mark.sql_engine_snapshot
