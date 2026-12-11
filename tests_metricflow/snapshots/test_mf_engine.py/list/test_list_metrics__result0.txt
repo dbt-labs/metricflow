@@ -32,6 +32,7 @@ docstring:
   'bookings_all_time',
   'bookings_all_time_at_start_of_month',
   'bookings_all_time_at_start_of_year',
+  'bookings_all_time_with_measure_filter',
   'bookings_at_start_of_month',
   'bookings_fill_nulls_with_0',
   'bookings_fill_nulls_with_0_without_time_spine',

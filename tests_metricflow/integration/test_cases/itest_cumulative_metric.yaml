@@ -633,3 +633,31 @@ integration_test:
     ) subq_1
     ON (subq_1.metric_time__hour <= subq_3.ts) AND (subq_1.metric_time__hour >= {{ render_date_trunc("subq_3.ts", TimeGranularity.HOUR) }})
     GROUP BY subq_3.ts
+---
+integration_test:
+  name: cumulative_metric_with_measure_input_filter
+  description: Query a cumulative metric whose measure input has a filter. Only rows matching the filter should accumulate.
+  model: SIMPLE_MODEL
+  metrics: ["bookings_all_time_with_measure_filter"]
+  group_bys: ["metric_time"]
+  order_bys: ["metric_time"]
+  time_constraint: ["2020-01-01", "2020-01-03"]
+  check_query: |
+    SELECT
+      SUM(b.bookings) AS bookings_all_time_with_measure_filter
+      , a.ds AS metric_time__day
+    FROM (
+      SELECT ds
+      FROM {{ mf_time_spine_source }}
+      WHERE {{ render_time_constraint("ds", "2020-01-01", "2020-01-03") }}
+    ) a
+    INNER JOIN (
+      SELECT
+        1 AS bookings
+        , ds
+      FROM {{ source_schema }}.fct_bookings
+      WHERE is_instant
+    ) b
+    ON b.ds <= a.ds
+    GROUP BY a.ds
+    ORDER BY a.ds
