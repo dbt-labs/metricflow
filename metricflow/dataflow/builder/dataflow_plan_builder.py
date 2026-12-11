@@ -704,7 +704,19 @@ class DataflowPlanBuilder:
             filter_location=WhereFilterLocation.for_metric(metric_spec.reference),
             filter_intersection=metric.filter,
         )
-        cumulative_metric_filter_spec_set = tuple(metric_definition_filter_specs) + metric_spec.where_filter_specs
+        # This is the filter attached to the input metric where it's referenced by the cumulative metric (e.g.
+        # `cumulative_type_params: {metric: {name: ..., filter: ...}}`, or a legacy `measure: {name: ..., filter: ...}`
+        # input, which is transformed into the former). It's distinct from the input metric's own definition-level
+        # filter, so it has to be resolved here.
+        input_metric_filter_specs = filter_spec_factory.create_from_where_filter_intersection(
+            filter_location=WhereFilterLocation.for_input_metric(
+                input_metric_reference=cumulative_metric_input.as_reference
+            ),
+            filter_intersection=cumulative_metric_input.filter,
+        )
+        cumulative_metric_filter_spec_set = (
+            tuple(metric_definition_filter_specs) + metric_spec.where_filter_specs + tuple(input_metric_filter_specs)
+        )
 
         simple_metric_recipe = self._build_simple_metric_recipe(
             simple_metric_input=self._manifest_object_lookup.simple_metric_name_to_input[cumulative_metric_input.name],

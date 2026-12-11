@@ -1,0 +1,7 @@
+kind: Fixes
+body: Apply the filter on a cumulative metric's input metric/measure, which was previously
+  silently dropped during dataflow plan construction
+time: 2026-12-11T14:00:00.000000Z
+custom:
+  Author: davidcelekli
+  Issue: "2164"
