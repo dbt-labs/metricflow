@@ -1,0 +1,62 @@
+name: CI (v2)
+
+# CI for the v2 branch. Everything outside .github/ on this branch is published from our development
+# repository by Copybara: PRs are imported there (import-pr.yml). This file and the rest of .github/
+# belong to this repo.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [v2]
+  pull_request:
+    branches: [v2]
+
+permissions:
+  contents: read
+
+jobs:
+  metricflow:
+    name: metricflow (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.5"
+          enable-cache: true
+          python-version: ${{ matrix.python-version }}
+      - run: uv sync --locked --package metricflow-sql
+      - run: uv run --no-sync ruff format --check packages
+      - run: uv run --no-sync ruff check packages
+      - run: >-
+          uv run --no-sync ty check --extra-search-path packages/metricflow-sidecar/src
+          packages/metricflow packages/metricflow-sidecar
+      - run: uv run --no-sync pytest
+        working-directory: packages/metricflow
+
+  dbt-metricflow:
+    name: dbt-metricflow
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: packages/dbt-metricflow
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.5"
+          enable-cache: true
+          cache-dependency-glob: |
+            uv.lock
+            packages/dbt-metricflow/uv.lock
+      # Its own environment, so dbt-core's pins don't constrain the workspace's. Syncing builds
+      # metricflow-sql-sidecar, which downloads a standalone CPython and pex's scie tools.
+      - run: uv sync --locked
+      - run: uv run --locked ty check --config-file ../../ty.toml --python-version 3.12 src tests
+      - run: uv run --locked pytest
