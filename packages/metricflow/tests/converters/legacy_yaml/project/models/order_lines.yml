@@ -1,0 +1,38 @@
+# The shop's order lines, in dbt's newer semantic layer YAML, and its time spine.
+version: 2
+
+models:
+  # One row per line of an order.
+  - name: order_lines
+    description: The lines of each order.
+    semantic_model: true
+    agg_time_dimension: shipped_at
+    columns:
+      - name: order_line_id
+        description: The line's id.  # its key
+        entity: primary
+        tests: [unique, not_null]
+      - {name: order_id, entity: {type: foreign, name: order}}
+      - name: shipped_at
+        granularity: day
+        dimension:
+          type: time
+    metrics:
+      - name: line_count
+        type: simple
+        agg: count
+        expr: order_line_id
+
+  - name: metricflow_time_spine
+    description: One row per day.
+    time_spine:
+      standard_granularity_column: date_day
+    columns:
+      - name: date_day
+        granularity: day
+
+# Not converted, so removed with the rest.
+saved_queries:
+  - name: line_totals
+    query_params:
+      metrics: [line_count]

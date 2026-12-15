@@ -1,0 +1,114 @@
+knowledge:
+  datasets:
+    - name: order_items
+      label: Order Items
+      description: The line items of every order. One row per order item.
+      source: ref('stg_order_items')
+      primary_key: [order_item_id]
+      relationships:
+        - name: order
+          label: Order
+          description: The order this line item belongs to.
+          target: orders
+          key: [{ name: order_id, expr: order_id }]
+          always_matches: true
+        - name: product
+          label: Product
+          description: The product that was ordered.
+          target: products
+          key: [{ name: product_id, expr: product_id }]
+          always_matches: true
+        - name: ordered_on
+          label: Ordered On
+          description: The calendar day the line item was ordered.
+          target: calendar
+          key: [{ name: day, expr: CAST(order.ordered_at AS DATE) }]
+          always_matches: true
+      calculations:
+        - name: revenue
+          label: Revenue
+          description: >-
+            The revenue generated for each order item. Revenue is calculated as a
+            sum of revenue associated with each product in an order.
+          expr: SUM(product.product_price)
+        - name: food_revenue
+          label: Food Revenue
+          description: The revenue from food in each order.
+          expr: SUM(product.product_price) FILTER (WHERE product.is_food_item)
+        - name: drink_revenue
+          label: Drink Revenue
+          description: The revenue from drinks in each order.
+          expr: SUM(product.product_price) FILTER (WHERE product.is_drink_item)
+        - name: median_revenue
+          label: Median Revenue
+          description: The median revenue generated for each order item. Excludes tax.
+          expr: MEDIAN(product.product_price)
+        - name: item_count
+          label: Order Items
+          description: Count of order items.
+          expr: COUNT(*)
+
+        - name: food_order_count
+          label: Food Orders
+          description: Count of orders that contain food order items.
+          expr: COUNT(DISTINCT order_id) FILTER (WHERE product.is_food_item)
+        - name: drink_order_count
+          label: Drink Orders
+          description: Count of orders that contain drink order items.
+          expr: COUNT(DISTINCT order_id) FILTER (WHERE product.is_drink_item)
+
+        # A product's supplies, summed once per line item, then summed.
+        - name: supply_cost_total
+          label: Supply Cost
+          description: >-
+            The cost for each order item. Cost is calculated as a sum of the
+            supply cost for each order item.
+          expr: SUM(SUM(product.supplies.supply_cost) PER (order_item_id))
+
+        # Windows over aggregates.
+        - name: cumulative_revenue
+          label: Cumulative Revenue (All Time)
+          description: >-
+            Running total of revenue, up to and including each day in the result.
+            Requires grouping by `ordered_on.day`.
+          expr: >-
+            SUM(AGG(revenue)) OVER (
+              PARTITION BY EXCLUDING ordered_on.day
+              ORDER BY ordered_on.day
+              ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+            )
+        - name: cumulative_revenue_by_month
+          label: Cumulative Revenue by Month
+          description: >-
+            Running total of revenue, up to and including each month in the result.
+            Requires grouping by `ordered_on.month`.
+          expr: >-
+            SUM(AGG(revenue)) OVER (
+              PARTITION BY EXCLUDING ordered_on.month
+              ORDER BY ordered_on.month
+              ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+            )
+        - name: revenue_prev_month
+          label: Revenue, Previous Month
+          description: Revenue in the month before each row. Requires grouping by `ordered_on.month`.
+          expr: >-
+            LAG(AGG(revenue)) OVER (
+              PARTITION BY EXCLUDING ordered_on.month
+              ORDER BY ordered_on.month
+            )
+        - name: revenue_growth_mom
+          label: Revenue Growth % M/M
+          description: >-
+            Percentage growth of revenue compared to 1 month ago. Excludes tax.
+            Requires grouping by `ordered_on.month`.
+          expr: >-
+            (AGG(revenue) - AGG(revenue_prev_month)) * 100
+            / NULLIF(AGG(revenue_prev_month), 0)
+        - name: revenue_share_of_total
+          label: Revenue Share of Total
+          description: Each row's revenue as a fraction of the result's total revenue.
+          expr: AGG(revenue) / NULLIF(SUM(AGG(revenue)) OVER (), 0)
+        - name: avg_revenue_per_customer
+          label: Average Revenue per Customer
+          description: Revenue summed per customer, then averaged.
+          expr: AVG(AGG(revenue) PER (order.customer.id))

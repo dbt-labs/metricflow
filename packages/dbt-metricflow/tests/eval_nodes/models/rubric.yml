@@ -1,0 +1,17 @@
+version: 2
+
+evals:
+  - name: rubric_context
+    description: A judge whose rubric uses the project's Jinja.
+    cases:
+      - name: count_orders
+        question: How many orders are there?
+        assertions:
+          - name: counts_every_order
+            type: llm_judge
+            model: openai/gpt-5-mini
+            rubric: >
+              Counts the rows of {{ ref('orders') }}: {{ var('expected_orders') }}
+              orders, none larger than {{ largest_amount() }}.
+              {{ doc('order_count_definition') }}
+              Mode: {{ env_var('DBT_EVAL_RUBRIC_MODE', 'strict') }}.

@@ -1,0 +1,84 @@
+# MetricFlow v1 semantics of the shop's orders and customers, in dbt's shorthand forms.
+version: 2
+
+semantic_models:
+  - name: orders
+    model: ref('orders')
+    config:
+      meta: {owner: sales}
+    defaults:
+      agg_time_dimension: ordered_at
+    entities:
+      - name: order
+        type: primary
+        expr: order_id
+      - name: customer
+        type: foreign
+        expr: customer_id
+    dimensions:
+      - name: ordered_at
+        type: time
+        type_params:
+          time_granularity: day
+      - name: channel
+        type: categorical
+      - name: is_large
+        type: categorical
+        expr: amount > 100
+    measures:
+      - name: revenue
+        agg: sum
+        expr: amount
+      - name: order_count
+        agg: sum
+        expr: 1
+        create_metric: true
+
+  - name: customers
+    model: ref('customers')
+    entities:
+      - name: customer
+        type: primary
+        expr: customer_id
+    dimensions:
+      - name: region
+        type: categorical
+
+metrics:
+  - name: revenue
+    label: Revenue
+    type: simple
+    type_params:
+      measure: revenue
+
+  - name: eu_revenue
+    type: simple
+    filter: "{{ Dimension('customer__region') }} = 'EU'"
+    type_params:
+      measure:
+        name: revenue
+        filter:
+          - "{{ Dimension('order__channel') }} = 'web'"
+
+  - name: weekly_revenue
+    type: cumulative
+    type_params:
+      measure: revenue
+      cumulative_type_params:
+        window: 7 days
+
+  - name: revenue_per_order
+    type: ratio
+    type_params:
+      numerator: revenue
+      denominator: order_count
+
+  - name: revenue_growth
+    type: derived
+    type_params:
+      expr: revenue - revenue_last_week
+      metrics:
+        - revenue
+        - name: revenue
+          alias: revenue_last_week
+          offset_window: 1 week

@@ -1,0 +1,17 @@
+models:
+  - name: stg_supplies
+    description: List of our supply expenses data with basic cleaning and transformation applied. One row per supply and product combination.
+    columns:
+      - name: supply_uuid
+        description: The unique key of our supplies per cost.
+        data_tests: [not_null, unique]
+      - name: supply_id
+        description: The id of the supply, which repeats across the products that use it.
+      - name: product_id
+        description: The foreign key relating to the product this supply goes into.
+      - name: supply_name
+        description: The name of the supply.
+      - name: supply_cost
+        description: The cost of the supply in USD.
+      - name: is_perishable_supply
+        description: A boolean indicating if this supply is perishable.

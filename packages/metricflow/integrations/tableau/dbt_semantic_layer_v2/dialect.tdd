@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+
+<!-- The server reads Trino SQL, which Tableau's Presto dialect writes. On top of it, AGG: the only
+     aggregate of a metric. Tableau matches a function by name and argument types, so AGG has one
+     definition per type a metric can have. -->
+<dialect name='MetricFlowSQL'
+         class='dbt_semantic_layer_v2'
+         base='PrestoDialect'
+         version='18.1'>
+  <function-map>
+    <!-- Without aggregation (Analysis > Aggregate Measures off) a metric has no value per row, and
+         the server reads a bare metric as NULL. -->
+    <function group='aggregate' name='AGG' return-type='int'>
+      <formula>AGG(%1)</formula>
+      <unagg-formula>%1</unagg-formula>
+      <argument type='int'/>
+    </function>
+    <function group='aggregate' name='AGG' return-type='real'>
+      <formula>AGG(%1)</formula>
+      <unagg-formula>%1</unagg-formula>
+      <argument type='real'/>
+    </function>
+    <function group='aggregate' name='AGG' return-type='str'>
+      <formula>AGG(%1)</formula>
+      <unagg-formula>%1</unagg-formula>
+      <argument type='str'/>
+    </function>
+    <function group='aggregate' name='AGG' return-type='bool'>
+      <formula>AGG(%1)</formula>
+      <unagg-formula>%1</unagg-formula>
+      <argument type='bool'/>
+    </function>
+    <function group='aggregate' name='AGG' return-type='date'>
+      <formula>AGG(%1)</formula>
+      <unagg-formula>%1</unagg-formula>
+      <argument type='date'/>
+    </function>
+    <function group='aggregate' name='AGG' return-type='datetime'>
+      <formula>AGG(%1)</formula>
+      <unagg-formula>%1</unagg-formula>
+      <argument type='datetime'/>
+    </function>
+  </function-map>
+</dialect>

@@ -1,0 +1,9 @@
+version: 2
+
+models:
+  - name: orders
+    columns:
+      - name: order_id
+        data_type: integer
+      - name: customer_id
+      - name: amount

@@ -1,0 +1,143 @@
+models:
+  - name: order_items
+    description: |
+      Items contained in each order. The grain of the table is one row per order item.
+    columns:
+      - name: order_item_id
+        data_tests:
+          - not_null
+          - unique
+      - name: order_id
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('orders')
+                field: order_id
+      - name: product_id
+      - name: ordered_at
+      - name: is_food_item
+      - name: is_drink_item
+
+      - name: product_price
+unit_tests:
+  - name: test_supply_costs_sum_correctly
+    description: "Test that the counts of drinks and food orders convert to booleans properly."
+    model: order_items
+    given:
+      - input: ref('stg_supplies')
+        rows:
+          - {product_id: 1, supply_cost: 4.50}
+          - {product_id: 2, supply_cost: 3.50}
+          - {product_id: 2, supply_cost: 5.00}
+      - input: ref('stg_products')
+        rows:
+          - {product_id: 1}
+          - {product_id: 2}
+      - input: ref('stg_order_items')
+        rows:
+          - {order_id: 1, product_id: 1}
+          - {order_id: 2, product_id: 2}
+          - {order_id: 2, product_id: 2}
+      - input: ref('stg_orders')
+        rows:
+          - {order_id: 1}
+          - {order_id: 2}
+    expect:
+      rows:
+        - {order_id: 1, product_id: 1, supply_cost: 4.50}
+        - {order_id: 2, product_id: 2, supply_cost: 8.50}
+        - {order_id: 2, product_id: 2, supply_cost: 8.50}
+
+# Converted by `metricflow-serve convert-legacy-yaml` from this file's MetricFlow v1 YAML.
+knowledge:
+  datasets:
+    - name: legacy.order_items
+      description: |
+        Items contained in each order. The grain of the table is one row per order item.
+      source: ref('order_items')
+      primary_key:
+        - order_item_id
+      calculations:
+        - name: msr_food_revenue
+          expr: SUM(case when is_food_item then product_price else 0 end)
+        - name: msr_revenue
+          expr: SUM(product_price)
+        - name: msr_drink_revenue
+          expr: SUM(case when is_drink_item then product_price else 0 end)
+        - name: cumulative_revenue
+          expr: |-
+            ARG_MIN(
+              SUM(AGG(msr_revenue)) OVER (
+                PARTITION BY EXCLUDING ordered_at
+                ORDER BY ordered_at
+                ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+              ) PER (metric_time.date_day WITH FILL),
+              ordered_at
+            )
+        - name: msr_median_revenue
+          expr: QUANTILE_CONT(product_price, 0.5 ORDER BY product_price)
+      relationships:
+        - name: order_item
+          target: order_item
+          key:
+            - name: id
+              expr: order_item_id
+        - name: rel_order_id
+          target: order_id
+          key:
+            - name: id
+              expr: order_id
+        - name: product
+          target: product
+          key:
+            - name: id
+              expr: product_id
+        - name: metric_time
+          target: time_spine__day
+          key:
+            - name: date_day
+              expr: ordered_at
+          always_matches: true
+    - name: legacy.order_items__offset_1_month
+      description: |
+        Items contained in each order. The grain of the table is one row per order item.
+      source: ref('order_items')
+      primary_key:
+        - order_item_id
+      calculations:
+        - name: msr_revenue
+          expr: SUM(product_price)
+      relationships:
+        - name: order_item
+          target: order_item
+          key:
+            - name: id
+              expr: order_item_id
+        - name: rel_order_id
+          target: order_id
+          key:
+            - name: id
+              expr: order_id
+        - name: product
+          target: product
+          key:
+            - name: id
+              expr: product_id
+  entities:
+    - name: legacy.order_item
+      key:
+        - name: id
+      sources:
+        - dataset: order_items
+          'on': order_item_id = :id
+      attributes:
+        - name: ordered_at
+          expr: order_items.ordered_at
+        - name: is_food_item
+          expr: order_items.is_food_item
+        - name: is_drink_item
+          expr: order_items.is_drink_item
+        - name: order_id
+          expr: order_items.rel_order_id
+        - name: product
+          expr: order_items.product

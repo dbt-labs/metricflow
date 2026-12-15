@@ -1,0 +1,38 @@
+metrics:
+  - name: revenue
+    label: Revenue
+    type: simple
+    type_params:
+      measure: revenue
+
+  - name: pro_revenue
+    type: simple
+    filter: "{{ Dimension('customer__plan') }} = 'pro'"
+    type_params:
+      measure:
+        name: revenue
+        filter:
+          - "{{ Dimension('order__is_large') }}"
+
+  - name: weekly_revenue
+    type: cumulative
+    type_params:
+      measure: revenue
+      cumulative_type_params:
+        window: 7 days
+
+  - name: revenue_per_order
+    type: ratio
+    type_params:
+      numerator: revenue
+      denominator: order_count
+
+  - name: revenue_growth
+    type: derived
+    type_params:
+      expr: revenue - revenue_last_week
+      metrics:
+        - revenue
+        - name: revenue
+          alias: revenue_last_week
+          offset_window: 1 week

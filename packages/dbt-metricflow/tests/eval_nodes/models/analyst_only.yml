@@ -1,0 +1,16 @@
+version: 2
+
+evals:
+  # Runs only on `analyst`, and fails, so its error names each agent it ran on.
+  - name: analyst_only
+    config:
+      agents: [analyst]
+      trials: 2
+      min_pass_count: 1
+    cases:
+      - name: largest_order
+        question: What is the largest order amount?
+        assertions:
+          - name: is_250
+            type: data_test
+            sql: select 1 from {{ this }} where amount <> 250

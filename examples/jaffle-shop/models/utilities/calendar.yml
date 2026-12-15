@@ -1,0 +1,7 @@
+models:
+  - name: calendar
+    description: One row per calendar day, from 2000-01-01 to 2030-01-01.
+    columns:
+      - name: day
+        description: The calendar day.
+        data_tests: [not_null, unique]

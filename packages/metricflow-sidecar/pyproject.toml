@@ -1,0 +1,39 @@
+[project]
+name = "metricflow-sql-sidecar"
+# metricflow-sql's version, which the executable carries. A placeholder: a release sets its tag's
+# version, with scripts/set_version.py.
+version = "0.0.0"
+description = "MetricFlow query compilation, bundled as a standalone command"
+# Its PyPI page: README.md is for this repository.
+readme = "PYPI.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+# The executable embeds its own Python: this is the installing environment's.
+requires-python = ">=3.9"
+classifiers = [
+    "Programming Language :: Python :: 3",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/metricflow_sql_sidecar"]
+
+[tool.hatch.build.targets.wheel.hooks.custom]
+
+# The executable is built from metricflow-sql, so a change to it rebuilds the wheel.
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "hatch_build.py" },
+    { file = "src/**/*.py" },
+    { file = "../metricflow/pyproject.toml" },
+    { file = "../metricflow/src/**/*" },
+    { file = "../../uv.lock" },
+]
+
+[tool.ruff]
+extend = "../../ruff.toml"
+target-version = "py39"

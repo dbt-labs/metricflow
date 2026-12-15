@@ -1,0 +1,87 @@
+[project]
+name = "metricflow-sql"
+# A placeholder: a release sets its tag's version, with scripts/set_version.py.
+version = "0.0.0"
+description = "MetricFlow's core semantic layer engine"
+# Its PyPI page: README.md is for this repository.
+readme = "PYPI.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
+dependencies = [
+    "jinja2>=3.1",
+    "msgspec>=0.19",
+    "sqlglot[c]>=30.38.0",
+    "wenmode>=0.15.2",
+]
+
+[project.scripts]
+metricflow-serve = "metricflow_sql.server.serve:main"
+
+[project.optional-dependencies]
+lookml = [
+    "lkml>=1.3.7",
+    # `--dbt-yaml` writes YAML as dbt reads it, YAML 1.1, e.g. quoting a label `yes`.
+    "pyyaml>=6.0",
+]
+yaml = [
+    # `convert-legacy-yaml` skips what `.dbtignore` ignores, as dbt does.
+    "pathspec>=0.12",
+    "ruamel-yaml>=0.18",
+]
+# With ruamel-yaml, so a server reads every bundle: YAML fragments and pages' frontmatter. The
+# sidecar's executable and the hosted service install this extra.
+server = [
+    "pathspec>=0.12",
+    "ruamel-yaml>=0.18",
+    "starlette>=0.47.0",
+    "uvicorn>=0.34.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+# Not `metricflow_sql.testing`: the suites' helpers, registries and cases, which only editable installs, as the
+# suites' environments are, can import.
+[tool.hatch.build.targets.wheel]
+packages = ["src/metricflow_sql"]
+exclude = ["src/metricflow_sql/testing"]
+
+# This directory also holds metricflow-sql's tests, docs, demos and scripts; the sdist is the library alone.
+[tool.hatch.build.targets.sdist]
+only-include = ["src"]
+exclude = ["src/metricflow_sql/testing"]
+
+# What metricflow_sql.testing and the suite need. The other suites' dev groups name the same.
+[dependency-groups]
+dev = [
+    "metricflow-sql[server,lookml,yaml]",
+    "duckdb>=1.5.6",
+    "hatchling",
+    "httpx2>=2.13",
+    "pytest>=8.0",
+    "pytest-timeout>=2.4",
+    "ruff==0.17.4",
+    "ty==0.0.101",
+    # protobuf ships no type information for GetMessageClass.
+    "types-protobuf",
+    # The LookML converter's `--dbt-yaml` writes with PyYAML.
+    "types-pyyaml>=6.0",
+]
+
+[tool.uv.sources]
+metricflow-sql = { workspace = true }
+
+# Each package's suite has these settings, apart from the root's: it imports its own helpers as
+# `tests.*`, so runs on its own.
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = ["--import-mode=importlib", "-p", "metricflow_sql.testing.plugin"]

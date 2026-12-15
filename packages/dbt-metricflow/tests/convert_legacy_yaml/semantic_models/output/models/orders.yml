@@ -1,0 +1,87 @@
+version: 2
+
+models:
+  - name: orders
+    columns:
+      - name: order_id
+        data_type: integer
+      - name: customer_id
+      - name: amount
+
+# Converted by `metricflow-serve convert-legacy-yaml` from this file's MetricFlow v1 YAML.
+knowledge:
+  datasets:
+    - name: legacy.orders
+      meta:
+        owner: sales
+      source: ref('orders')
+      primary_key:
+        - order_id
+      calculations:
+        - name: msr_revenue
+          expr: SUM(amount)
+        - name: pro_revenue
+          expr: SUM(amount) FILTER(WHERE (customer.plan = 'pro') AND (amount > 100))
+        - name: weekly_revenue
+          expr: |-
+            ARG_MIN(
+              SUM(AGG(msr_revenue)) OVER (
+                PARTITION BY EXCLUDING CAST('2025-01-01' AS DATE)
+                ORDER BY CAST('2025-01-01' AS DATE)
+                RANGE BETWEEN INTERVAL '6' DAY PRECEDING AND CURRENT ROW
+              ) PER (metric_time.date_day WITH FILL),
+              CAST('2025-01-01' AS DATE)
+            )
+        - name: msr_order_count
+          expr: SUM(1)
+      relationships:
+        - name: order
+          target: order
+          key:
+            - name: id
+              expr: order_id
+        - name: customer
+          target: customer
+          key:
+            - name: id
+              expr: customer_id
+        - name: metric_time
+          target: time_spine__day
+          key:
+            - name: date_day
+              expr: CAST('2025-01-01' AS DATE)
+          always_matches: true
+    - name: legacy.orders__offset_1_week
+      meta:
+        owner: sales
+      source: ref('orders')
+      primary_key:
+        - order_id
+      calculations:
+        - name: msr_revenue
+          expr: SUM(amount)
+      relationships:
+        - name: order
+          target: order
+          key:
+            - name: id
+              expr: order_id
+        - name: customer
+          target: customer
+          key:
+            - name: id
+              expr: customer_id
+  entities:
+    - name: legacy.order
+      key:
+        - name: id
+      sources:
+        - dataset: orders
+          'on': order_id = :id
+      attributes:
+        - name: ordered_at
+          expr: CASE WHEN orders.order_id IS NOT NULL THEN CAST('2025-01-01' AS DATE) END
+        - name: is_large
+          expr: orders.amount > 100
+        - name: customer
+          expr: orders.customer

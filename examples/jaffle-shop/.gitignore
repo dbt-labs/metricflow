@@ -1,0 +1,10 @@
+target/
+dbt_packages/
+dbt_internal_packages/
+logs/
+profiles.yml
+*.duckdb
+*.duckdb.wal
+seeds/*.csv
+.sidecar/
+.user.yml

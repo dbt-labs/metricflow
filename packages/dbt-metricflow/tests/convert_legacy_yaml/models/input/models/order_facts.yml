@@ -1,0 +1,40 @@
+version: 2
+
+models:
+  - name: order_facts
+    description: The shop's orders.
+    semantic_model:
+      config:
+        meta: {owner: sales}
+    agg_time_dimension: ordered_at
+    columns:
+      - name: order_id
+        entity: primary
+      - name: customer_id
+        entity:
+          type: foreign
+          name: customer
+      - name: ordered_at
+        granularity: day
+        dimension:
+          type: time
+    derived_semantics:
+      dimensions:
+        - name: is_large
+          type: categorical
+          expr: amount > 100
+    metrics:
+      - name: revenue
+        label: Revenue
+        type: simple
+        agg: sum
+        expr: amount
+      - name: order_count
+        type: simple
+        agg: sum
+        expr: 1
+      - name: large_revenue
+        type: simple
+        agg: sum
+        expr: amount
+        filter: "{{ Dimension('order_id__is_large') }}"

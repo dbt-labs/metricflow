@@ -1,0 +1,3 @@
+# metricflow-sql-sidecar
+
+Something is cooking...

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+
+<!-- With the environment, which connectionMetadata.xml adds, the same three fields as the sign-in of dbt Semantic
+     Layer's connector. -->
+<connection-fields>
+  <field name="server" label="Host" value-type="string" category="endpoint" />
+
+  <!-- Not shown: there is no user name to ask for, as the server takes the account from the token. -->
+  <field name="authentication" label="Authentication" category="authentication" value-type="string" editable="false" default-value="auth-pass" />
+  <field name="password" label="Token" category="authentication" value-type="string" secure="true" />
+</connection-fields>

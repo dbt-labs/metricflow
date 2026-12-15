@@ -1,0 +1,42 @@
+models:
+  - name: products
+    description: |
+      Product dimension table. The grain of the table is one row per product.
+    columns:
+      - name: product_id
+      - name: product_name
+      - name: product_type
+      - name: product_description
+      - name: is_food_item
+      - name: is_drink_item
+      - name: product_price
+
+# Converted by `metricflow-serve convert-legacy-yaml` from this file's MetricFlow v1 YAML.
+knowledge:
+  datasets:
+    - name: legacy.products
+      description: |
+        Product dimension table. The grain of the table is one row per product.
+      source: ref('products')
+      primary_key:
+        - product_id
+  entities:
+    - name: legacy.product
+      key:
+        - name: id
+      sources:
+        - dataset: products
+          'on': product_id = :id
+      attributes:
+        - name: product_name
+          expr: products.product_name
+        - name: product_type
+          expr: products.product_type
+        - name: product_description
+          expr: products.product_description
+        - name: is_food_item
+          expr: products.is_food_item
+        - name: is_drink_item
+          expr: products.is_drink_item
+        - name: product_price
+          expr: products.product_price

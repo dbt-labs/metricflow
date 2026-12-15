@@ -1,0 +1,57 @@
+version: 2
+
+models:
+  - name: customers
+    description: One row per customer.
+    columns:
+      - name: customer_id
+        data_type: integer
+      - name: plan
+        description: The customer's subscription plan.
+    # A dataset with nothing but the model's columns.
+    dataset: true
+
+  - name: orders
+    columns:
+      - name: order_id
+        data_type: integer
+      - name: customer_id
+      - name: amount
+    calculations:
+      - name: revenue
+        expr: SUM(amount)
+    relationships:
+      - name: customer
+        target: customer
+        key: [{ name: id, expr: customer_id }]
+
+knowledge:
+  entities:
+    - name: customer
+      key:
+        - name: id
+      sources:
+        - dataset: customers
+          on: customer_id = :id
+      attributes:
+        - name: plan
+          expr: customers.plan
+
+  constellations:
+    - name: sales
+      roles:
+        - name: customer
+          datatype: REF(customer)
+      metrics:
+        - name: revenue
+          expr: AGG(orders.revenue)
+      facts:
+        - dataset: orders
+          roles:
+            - name: customer
+              expr: customer
+
+  pages:
+    - name: sales
+      label: Sales
+      path: sales.md

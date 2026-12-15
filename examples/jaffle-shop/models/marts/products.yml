@@ -1,0 +1,22 @@
+knowledge:
+  datasets:
+    - name: products
+      label: Products
+      description: The jaffle menu. One row per product.
+      source: ref('stg_products')
+      primary_key: [product_id]
+      relationships:
+        - name: supplies
+          label: Supplies
+          description: The supplies this product is made from.
+          target: supplies
+          key: [{ name: product_id, expr: product_id }]
+      calculations:
+        - name: product_count
+          label: Products
+          description: Count of distinct products.
+          expr: COUNT(DISTINCT product_id)
+        - name: average_price
+          label: Average Price
+          description: Average menu price across products.
+          expr: AVG(product_price)

@@ -1,0 +1,25 @@
+<?xml version='1.0' encoding='utf-8' ?>
+
+<tdr class='dbt_semantic_layer_v2'>
+  <connection-resolver>
+    <connection-builder>
+      <script file='connectionBuilder.js'/>
+    </connection-builder>
+    <connection-normalizer>
+      <required-attributes>
+        <default-attributes>
+          <default-attribute name='authentication'>auth-pass</default-attribute>
+        </default-attributes>
+        <attribute-list>
+          <attr>server</attr>
+          <attr>dbname</attr>
+          <attr>authentication</attr>
+          <attr>password</attr>
+        </attribute-list>
+      </required-attributes>
+    </connection-normalizer>
+    <connection-properties>
+      <script file='connectionProperties.js'/>
+    </connection-properties>
+  </connection-resolver>
+</tdr>

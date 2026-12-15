@@ -1,0 +1,8 @@
+eval_nodes:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: eval_nodes.duckdb
+      schema: main
+      threads: 1

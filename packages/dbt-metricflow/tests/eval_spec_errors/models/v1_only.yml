@@ -1,0 +1,24 @@
+version: 2
+
+# What dbt v1 reads but doesn't run yet, though dbt v2 does: a dbt/ judge, refused as the command
+# starts, as dbt v2 refuses providers it can't call. Agents run on Wizard, on any model it runs.
+agents:
+  - name: gateway_agent
+    type: base
+    ai_model: dbt/claude-sonnet-5
+  - name: gemini_agent
+    type: base
+    ai_model: gemini/gemini-3-pro
+
+evals:
+  - name: v1_unsupported
+    config:
+      agents: [analyst]
+    cases:
+      - name: count
+        question: How many orders are there?
+        assertions:
+          - name: judged_on_gateway
+            type: llm_judge
+            model: dbt/claude-sonnet-5
+            rubric: Counts every order.

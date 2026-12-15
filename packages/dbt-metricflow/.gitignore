@@ -1,0 +1,2 @@
+# The docs', written by `task mfsql:bundle-docs`.
+src/dbt_metricflow_sql/llms-full.txt

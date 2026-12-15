@@ -1,0 +1,31 @@
+knowledge:
+  entities:
+    - name: customer
+      label: Customer
+      description: A jaffle shop customer.
+      key:
+        - name: id
+          datatype: VARCHAR
+      # A source matches one row per key: orders, by each customer's first order.
+      sources:
+        - dataset: customers
+          on: customer_id = :id
+        - dataset: orders
+          on: customer_id = :id AND customer_order_number = 1
+      attributes:
+        - name: name
+          label: Customer Name
+          description: The customer's full name.
+          expr: customers.customer_name
+        - name: type
+          label: Customer Type
+          description: "'new' if the customer has only placed one order, else 'returning'."
+          expr: orders.customer_type
+        - name: first_ordered_at
+          label: First Ordered At
+          description: When the customer placed their first order.
+          expr: orders.first_ordered_at
+        - name: last_ordered_at
+          label: Last Ordered At
+          description: When the customer placed their most recent order.
+          expr: orders.last_ordered_at

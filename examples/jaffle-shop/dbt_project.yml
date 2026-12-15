@@ -1,0 +1,37 @@
+name: "jaffle_shop"
+version: "3.0.0"
+config-version: 2
+require-dbt-version: ">=2.0.0"
+
+profile: default
+
+model-paths: ["models"]
+macro-paths: ["macros"]
+seed-paths: ["seeds"]
+
+target-path: "target"
+clean-targets: ["target", "dbt_packages"]
+
+seeds:
+  jaffle_shop:
+    +schema: raw
+
+models:
+  jaffle_shop:
+    staging:
+      +materialized: view
+    utilities:
+      +materialized: table
+    # Models written in MetricFlow SQL, downstream of the semantic layer.
+    rollups:
+      +materialized: table
+
+vars:
+  # The semantic layer is written in MetricFlow v2, so there's no v1 to convert.
+  metricflow_convert_legacy: false
+  # Don't publish to the dbt platform from a local run.
+  metricflow_publish: false
+
+flags:
+  beta_features:
+    metricflow_v2: true

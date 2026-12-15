@@ -1,0 +1,2990 @@
+"""Converts a Looker explore into a v1 fragment, and LookML that queries it through the server.
+
+    uv run python -m metricflow_sql.converters.lookml ../analytics/shop.model.lkml orders \\
+      --connection metricflow \\
+      --user-attribute warehouse_schema=analytics --out out/orders
+
+Each view becomes a dataset and a LookML view of the same name, shared by explores, and each
+join becomes a relationship to the joined dataset. Each explore reads its base dataset, e.g.
+
+    SELECT accounts.account_facts.tier, AGG(revenue.total_revenue), AGG(accounts.account_count)
+    FROM metrics.public.revenue(since => ...) AS revenue
+
+where `accounts.account_facts` is the path of relationships to a joined view. Looker keeps the
+explore's join relationships, so it dedupes a joined view's values with symmetric aggregates
+over its primary key, as it does on the warehouse. A view another explore joins differently gets
+a relationship of its own, e.g. `current_regions__region_history`, and an explore reaching a shared
+view through other relationships joins a copy of it read through those. What can't be converted is
+left out, and reported.
+
+With `--dbt-yaml`, the datasets are written as a dbt project's schema files instead, one for each
+LookML view, which dbt-metricflow-sql reads:
+
+    python -m metricflow_sql.converters.lookml shop.model.lkml --connection metricflow \\
+      --out out/lookml --dbt-yaml models/semantic_layer --manifest target/manifest.json
+
+With `--manifest`, a dataset whose table a dbt model, seed, snapshot or source builds reads it as
+`{{ ref(...) }}` or `{{ source(...) }}`. dbt reads the YAML's SQL in its warehouse's dialect, so
+`--dialect` must be that, e.g. `snowflake`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import fnmatch
+import json
+import logging
+import operator
+import re
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime, time
+from pathlib import Path
+from typing import Any, cast, override
+from urllib.parse import quote
+from zoneinfo import ZoneInfo, available_timezones
+
+import lkml
+import sqlglot
+import yaml
+from sqlglot import TokenType, exp
+from sqlglot.dialects.dialect import Dialect, NormalizationStrategy
+from sqlglot.errors import SqlglotError
+
+from metricflow_sql import __version__
+from metricflow_sql.objects.base import DEFAULT_NAMESPACE
+from metricflow_sql.utils.normalize import canonical, read_identifier, strategy_of
+from metricflow_sql.utils.ordered_set import OrderedSet
+
+logger = logging.getLogger(__name__)
+
+# A column of the view's table, e.g. `${TABLE}.month`, or quoted, e.g. Snowflake's `${TABLE}."MONTH"`.
+_TABLE_COLUMN = re.compile(r"\$\{TABLE\}\.(\w+|\"[^\"]+\"|`[^`]+`)")
+# A field, e.g. `${month}`, or another view's, e.g. `${accounts.region}`.
+_REF = re.compile(r"\$\{(\w+)(?:\.(\w+))?\}")
+_EQUALITY = re.compile(r"\$\{(\w+)\.(\w+)\}\s*=\s*\$\{(\w+)\.(\w+)\}")
+# Liquid, e.g. `{% if x %}` or `{{ value }}`.
+_LIQUID = re.compile(r"\{[{%]")
+# A user attribute, e.g. `{{ _user_attributes['schema'] }}`.
+_USER_ATTRIBUTE = re.compile(r"\{\{\s*_user_attributes\['(\w+)'\]\s*\}\}")
+# A parameter, e.g. `{% parameter since %}`.
+_PARAMETER = re.compile(r"\{%\s*parameter\s+(\w+)\s*%\}")
+_PARAMETER_JOIN = "join on a Liquid parameter"
+# Whether the query reads a field, which Looker knows, e.g. `accounts.region._in_query`.
+_QUERY_FLAG = re.compile(r"\b\w+\.(\w+)\._(in_query|is_filtered|is_selected)\b")
+# Whether a parameter has a value, which Looker knows, e.g.
+# `accounts.mode._parameter_value == 'include'`. Other values stay Liquid, e.g. `'a-b'` or `'A'`,
+# which would name their flags like `'a_b'`'s or `'a'`'s, as names don't tell case apart, and
+# other spacing, which the view's JSON escapes.
+_PARAMETER_VALUE = re.compile(r"\b(?:(\w+)\.)?(\w+)\._parameter_value *== *'([a-z0-9_]+)'")
+# An `if` on query flags once they're parameters, e.g. `{% if :region_in_query %} a {% else %} b
+# {% endif %}`.
+_FLAG_IF = re.compile(
+    r"\{%\s*if\s+(:\w+(?:\s+(?:and|or)\s+:\w+)*)\s*%\}(.*?)\{%\s*else\s*%\}(.*?)\{%\s*endif\s*%\}",
+    re.DOTALL,
+)
+# A number filter's comparison and number, e.g. `<>0`, `>=31` or `5`.
+_NUMBER_FILTER = re.compile(r"(<>|<=|>=|<|>|=)?\s*(-?\d+(?:\.\d+)?)")
+# Looker's string filter syntax beyond one pattern: a list, e.g. `Pro,Enterprise`, an escape,
+# e.g. `50^%`, `EMPTY`, or a backtick, which the drill's filter expression quotes with.
+_STRING_SYNTAX = re.compile(r"[,^`]|\bEMPTY\b", re.IGNORECASE)
+# A custom measure's string filter of exact values: any of a list, e.g. `"Usage_Credits",Pro`,
+# each quoted or without wildcards, or all but one, e.g. `-Freemium`.
+_EXACT_VALUE = r'"[^"\\]*"|[^-",%_^`\\\s](?:[^",%_^`\\]*[^",%_^`\\\s])?'
+_EXACT_VALUES = re.compile(f"-?(?:{_EXACT_VALUE})|(?:{_EXACT_VALUE})(?:,(?:{_EXACT_VALUE}))+")
+# A date filter's range of days, e.g. `2025/02/01 to 2025/04/01`, which leaves out its end.
+_DATE_RANGE = re.compile(r"(\d{4})/(\d{2})/(\d{2}) to (\d{4})/(\d{2})/(\d{2})")
+# A Looker expression's spaces and comments, which it drops, and its strings, which it keeps.
+_EXPRESSION_SPACE = re.compile(r'("(?:[^"\\]|\\.)*")|\s+|#[^\n]*')
+# One of the terms a custom measure's filter expression ORs, without spaces, followed by the next.
+_EXPRESSION_TERM = re.compile(
+    r'(?:substring\(\$\{(?P<string>\w+\.\w+)\},[01],1\)="(?P<char>[^"\\$]*)"'
+    r"|extract_months\(\$\{(?P<month>\w+\.\w+)\}\)=(?P<number>\d+)"
+    r"|trunc_months\(\$\{(?P<current>\w+\.\w+)\}\)=trunc_months\(now\(\)\))(?=OR.|$)",
+    re.IGNORECASE,
+)
+# A field a table calculation reads, e.g. `${x:total}`, or a string, whose text stays as it is.
+_EXPRESSION_FIELD = re.compile(r'"(?:[^"\\]|\\.)*"|\$\{(\w+)(:\w+)?\}')
+# Where a tile or query names fields, as one, a sort on one, e.g. `x desc 0`, or a mapping's keys.
+_FIELD_PATHS = (
+    "fields pivots sorts hidden_fields hidden_series hidden_pivots column_order filters series_*"
+    " conditional_formatting.fields y_axes.series.id y_axes.series.axisId join_fields.field_name"
+    " query_fields.measures.name query_fields.measures.suggest_dimension"
+)
+
+# The dialect the explores' SQL is in, and the converter writes, unless `convert` is given another.
+DEFAULT_DIALECT = "bigquery"
+# The converter's own SQL, e.g. a timeframe's, is built as BigQuery's, and transpiles to the dialect.
+_BIGQUERY = "bigquery"
+# The SQL Looker sends the server, for the converted LookML's.
+_LOOKML_DIALECT = "trino"
+# Stands in for a reference while LookML's SQL parses, e.g. `${accounts.region}`.
+_PLACEHOLDER = "__lookml_{}"
+# Stands in for a joined view's field in a join key's field, until it moves to the join's `on`.
+_JOINED_PLACEHOLDER = "__joined_{}"
+# Prefixes a call of a function an explore's `sql_preamble` defines, e.g. `__preamble_median(...)`,
+# so sqlglot reads it as that function's rather than as its own of the name, e.g. `MEDIAN`.
+_PREAMBLE_CALL = "__preamble_"
+
+
+type _Template = Callable[[exp.Expr], exp.Expr]
+
+# Looker offers these when a time dimension group omits timeframes or leaves it empty.
+_DEFAULT_TIMEFRAMES = (
+    "date",
+    "day_of_month",
+    "day_of_week",
+    "day_of_week_index",
+    "day_of_year",
+    "hour",
+    "hour_of_day",
+    "minute",
+    "month",
+    "month_name",
+    "month_num",
+    "quarter",
+    "quarter_of_year",
+    "time",
+    "time_of_day",
+    "week",
+    "week_of_year",
+    "year",
+)
+# Looker offers these when a duration dimension group omits intervals.
+_DURATION_INTERVALS = ("day", "hour", "minute", "month", "quarter", "second", "week", "year")
+
+# The SQL Looker writes for a dimension group's timeframe, e.g. `${created_month}`.
+_TIMEFRAMES: dict[str, _Template] = {
+    "raw": lambda sql: sql,
+    # `time` is the underlying datetime, but unlike `raw`, Looker converts it.
+    "time": lambda sql: sql,
+    "date": lambda sql: exp.func("DATE", sql, dialect=_BIGQUERY),
+    "month": lambda sql: exp.func(
+        "FORMAT_DATETIME", exp.Literal.string("%Y-%m"), sql, dialect=_BIGQUERY
+    ),
+}
+_COUNT_DISTINCT = sqlglot.parse_one("COUNT(DISTINCT :sql)", read=_BIGQUERY)
+# Looker's median for BigQuery; other dialects' is MEDIAN, which sqlglot transpiles.
+_MEDIAN = sqlglot.parse_one("APPROX_QUANTILES(:sql, 2)[OFFSET(1)]", read=_BIGQUERY)
+_AGGREGATES: dict[str, _Template] = {
+    "sum": lambda sql: exp.func("COALESCE", exp.func("SUM", sql), 0),
+    "count": lambda sql: exp.func("COUNT", sql),
+    "count_distinct": lambda sql: exp.replace_placeholders(_COUNT_DISTINCT, sql=sql),
+    "average": lambda sql: exp.func("AVG", sql),
+    "max": lambda sql: exp.func("MAX", sql),
+    "min": lambda sql: exp.func("MIN", sql),
+    "median": lambda sql: exp.replace_placeholders(_MEDIAN, sql=sql),
+    "number": lambda sql: sql,
+}
+# The measures Looker aggregates in the converted LookML, see `_Converter.lookml_measure`.
+_VALUE_TYPES = ("sum", "count_distinct", "average", "min", "max")
+# Looker dedupes these on `sql_distinct_key` before aggregating.
+_DISTINCT_AGGREGATES = ("sum_distinct", "average_distinct", "median_distinct")
+# A number filter's comparisons, e.g. `<>0`.
+_COMPARISONS: dict[str, Callable[[exp.Expr, exp.Expr], exp.Expr]] = {
+    "<>": lambda sql, number: sql.neq(number),
+    "<=": operator.le,
+    ">=": operator.ge,
+    "<": operator.lt,
+    ">": operator.gt,
+    "=": lambda sql, number: sql.eq(number),
+}
+# As BigQuery's types, which transpile to the dialect's, e.g. `DOUBLE` for Snowflake's FLOAT64.
+_PARAMETER_TYPES = {"date": "DATE", "number": "FLOAT64", "string": "STRING"}
+# The joins a relationship can express, and Looker's default.
+_RELATIONSHIPS = ("many_to_one", "one_to_one", "one_to_many", "many_to_many")
+_DEFAULT_RELATIONSHIP = "many_to_one"
+_FIELD_KINDS = ("parameters", "filters", "dimensions", "dimension_groups", "measures")
+# Each explore can add to these, e.g. a relationship to a view only it joins, or a LookML view's
+# field only it converts; the rest must agree.
+_UNITED = ("calculations", "relationships", *_FIELD_KINDS, "sets")
+# Keys holding lists of field references, e.g. `fields: [accounts.core_fields*]`.
+_FIELD_LISTS = ("fields", "drill_fields", "required_fields")
+
+
+@dataclass(frozen=True)
+class Conversion:
+    fragment: dict[str, Any]
+    """A v1 fragment."""
+    lookml: dict[str, str]
+    """LookML files, keyed by file name."""
+    skipped: dict[str, list[str]]
+    """Fields left out, e.g. `revenue.owner_label`, keyed by why."""
+
+
+class _Skip(Exception):
+    pass
+
+
+class _CopiesDiffer(Exception):
+    """Copies of a view, see `convert`, whose fields convert differently from the view's."""
+
+    def __init__(self, copies: set[str]) -> None:
+        super().__init__(copies)
+        self.copies = copies
+
+
+type _Resolve = Callable[[str, str, str], exp.Expr]
+# A field's calculation, its converted LookML's SQL for a `filter` or a parameter, which Looker
+# renders, or why it was skipped.
+type _Result = exp.Expr | str | _Skip
+
+
+@dataclass
+class _Converter:
+    views: dict[str, dict[str, Any]]
+    explore: dict[str, Any]
+    user_attributes: dict[str, str]
+    dialect: str = DEFAULT_DIALECT
+    """The dialect the explore's SQL is in, and the fragment's."""
+    relationships: dict[str, str] = field(default_factory=dict)
+    """By joined view, e.g. `{region_history: current_regions__region_history}`; else its name."""
+    renamed: dict[str, set[str]] = field(default_factory=dict)
+    """By view, the fields an explore on it renames as they're named like what it joins, so
+    the explores that join the view name them alike."""
+    timezone: str | None = None
+    """Looker's query timezone, which converts the time dimension groups that don't opt out."""
+    looker_converts: bool = False
+    """Whether Looker's connection has the timezone, so Looker converts the time fields a query
+    reads, and only the references in other fields' SQL convert here."""
+    back: dict[str, str] = field(default_factory=dict)
+    """By joined view, its relationship back to the base, see `back_explores`."""
+    copied: dict[str, str] = field(default_factory=dict)
+    """By join with `from`, the view it copies, e.g. `{referral_account: accounts}`."""
+    base: str = field(init=False)
+    parents: dict[str, str] = field(init=False)
+    """The view each joined view hangs off."""
+    paths: dict[str, list[str]] = field(init=False)
+    """The relationship path from the base view to each view in the explore."""
+    dropped: dict[str, str] = field(init=False)
+    """Why each skipped join is skipped: its relationship, or a skipped join it hangs off."""
+    definitions: dict[tuple[str, str], tuple[str, dict[str, Any]]] = field(init=False)
+    """Each view's fields by name, except its dimension groups: Looker names a group's fields by its
+    timeframes, e.g. `created_date`, so a dimension can share the group's name."""
+    groups: dict[tuple[str, str], dict[str, Any]] = field(init=False)
+    """Each view's dimension groups by name."""
+    columns: dict[str, OrderedSet[str]] = field(init=False)
+    """Every `${TABLE}.col` each view's LookML reads."""
+    results: dict[tuple[str, str, bool], _Result] = field(default_factory=dict)
+    """By view, field name and whether the field is a dimension group."""
+    functions: dict[str, exp.Create | str] = field(default_factory=dict)
+    """The temporary functions the explores' `sql_preamble`s define, see `_preambles`."""
+    native: frozenset[str] = frozenset()
+    """The measures that keep their Looker type, e.g. `revenue.total`, see `lookml_measure`."""
+    crossing: dict[tuple[str, str], str] = field(default_factory=dict)
+    """By view and measure filtering on other views' fields, how it keeps its type, see
+    `lookml_measure`: `fold` or `native`."""
+
+    def __post_init__(self) -> None:
+        self.base = self.explore.get("view_name", self.explore["name"])
+        self.parents, self.paths, self.dropped = {}, {self.base: []}, {}
+        for join in self.explore.get("joins", []):
+            view = join["name"]
+            if _relationship(join) not in _RELATIONSHIPS:
+                self.dropped[view] = f"{_relationship(join)} join"
+                continue
+            # The compiler keeps a one-to-many join from double counting by telling the joined
+            # rows apart by their key.
+            if _relationship(join) == "one_to_many" and not self.primary_key(view):
+                self.dropped[view] = "one_to_many join without a primary key"
+                continue
+            # A relationship binds the parent's values, not a parameter, which would drop the term.
+            if _PARAMETER.search(join["sql_on"]):
+                self.dropped[view] = _PARAMETER_JOIN
+                continue
+            parents = {match[1] for match in _REF.finditer(join["sql_on"])} - {view}
+            # A relationship hangs off one view, so a key read from several, e.g.
+            # `coalesce(${a.account_id}, ${b.account_id}) = ${accounts.id}`, has no relationship.
+            if len(parents) == 2 and (host := self.sibling(join, parents)):
+                parents = {host}
+            if len(parents) != 1:
+                self.dropped[view] = "join on several views"
+                continue
+            (parent,) = parents
+            if parent in self.dropped:
+                self.dropped[view] = "joined through a skipped join"
+                continue
+            # Looker counts each row of both views once, by their primary keys, as the compiler
+            # does by their keys.
+            if _relationship(join) == "many_to_many" and not (
+                self.primary_key(view) and self.primary_key(parent)
+            ):
+                self.dropped[view] = "many_to_many join without primary keys"
+                continue
+            self.parents[view] = parent
+            self.paths[view] = [*self.paths[parent], view]
+        self.definitions, self.groups = {}, {}
+        for view in self.paths:
+            for kind, definition in self.fields(view):
+                if kind == "dimension_groups":
+                    self.groups[(view, definition["name"])] = definition
+                else:
+                    self.definitions[(view, definition["name"])] = (kind, definition)
+        self.columns = {
+            view: OrderedSet(
+                name
+                for text in _strings(self.views[view])
+                for column in _TABLE_COLUMN.findall(text)
+                if (name := _column_name(column, self.dialect)) is not None
+            )
+            for view in self.paths
+        }
+
+    def sibling(self, join: dict[str, Any], parents: set[str]) -> str | None:
+        """
+        The view a join on two sibling views hangs off, e.g.
+
+            join: loyalty_history {
+              sql_on: ${customer_history.date} = ${loyalty_history.date}
+                and ${loyalty_accounts.id} = ${loyalty_history.loyalty_account_id} ;;
+            }
+
+        reads `customer_history` and `loyalty_accounts`, which both join `customers` on its
+        customer. `loyalty_accounts`, the view joined later, moves under `customer_history` on
+        that customer, so `loyalty_history` hangs off `customer_history` and reads
+        `loyalty_accounts.id` through the relationship to it, as Looker's join does.
+
+        The moved view is then reached only through the other, while Looker joins it from the
+        parent when a query reads nothing else, so it leaves out rows with no match there, e.g. the
+        loyalty accounts of a customer with no history.
+
+        Only when both siblings' joins equate fields with the parent's, the join reads the moved
+        view's columns, and the moved view has a primary key and no joins of its own.
+        """
+        if self.base in parents or not parents <= self.paths.keys():
+            return None
+        host, sibling = sorted(parents, key=list(self.paths).index)
+        dimensions = {d["name"]: d.get("sql") for d in self.views[sibling].get("dimensions", [])}
+        for match in _REF.finditer(join["sql_on"]):
+            target, name = _target(join["name"], match)
+            if target == sibling and not _TABLE_COLUMN.fullmatch(dimensions.get(name) or ""):
+                return None
+        parent = self.parents[host]
+        on = _equalities(self.join_by_view(sibling)["sql_on"], parent, sibling)
+        if on is not None and self.parents[sibling] == host:
+            # Moved by an earlier join.
+            return host
+        host_fields = dict(_equalities(self.join_by_view(host)["sql_on"], parent, host) or [])
+        if (
+            on is None
+            or self.parents[sibling] != parent
+            or not all(field in host_fields for field, _ in on)
+            or self.primary_key(sibling) is None
+            or sibling in self.parents.values()
+        ):
+            return None
+        self.parents[sibling] = host
+        self.paths[sibling] = [*self.paths[host], sibling]
+        return host
+
+    def back_explores(self) -> dict[str, dict[str, Any]]:
+        """
+        By view joined off the base on its primary key whose fields read the base, the explore on
+        the view that joins the base back, e.g. for `items` reading `${orders.user_id}` in
+
+            explore: orders { join: items { sql_on: ${orders.id} = ${items.order_id} ;; } }
+
+        an explore `items` joining `orders` on `${items.order_id} = ${orders.id}`. Each item has one
+        order, so its fields read the order's dimensions through that relationship without double
+        counting.
+
+        Looker left joins the view, so a base row the view doesn't match still has the base's
+        values, where the view reads none: a field reading the base is NULL for an order without
+        items, and a measure doesn't count it.
+        """
+        explores = {}
+        for join in self.joins():
+            view = join["name"]
+            pairs = _equalities(join["sql_on"], self.base, view) or []
+            if (
+                self.parents[view] == self.base
+                and [key for key, _ in pairs] == [self.primary_key(self.base)]
+                and (
+                    any(
+                        _target(view, match)[0] == self.base
+                        for match in _REF.finditer(json.dumps(self.views[view]))
+                    )
+                    # A filter names its field without `${...}`, e.g. `[orders.status: "paid"]`.
+                    or any(
+                        name.rsplit(".", 1)[0] == self.base
+                        for _, field in self.fields(view)
+                        for name, _ in self.filters(view, field)
+                    )
+                )
+            ):
+                ((key, field),) = pairs
+                sql_on = f"${{{view}.{field}}} = ${{{self.base}.{key}}}"
+                explores[view] = {"name": view, "joins": [{"name": self.base, "sql_on": sql_on}]}
+        return explores
+
+    def joins(self) -> list[dict[str, Any]]:
+        """The explore's joins that relationships can express."""
+        return [join for join in self.explore.get("joins", []) if join["name"] in self.parents]
+
+    def fields(self, view: str) -> Iterator[tuple[str, dict[str, Any]]]:
+        for kind in _FIELD_KINDS:
+            for definition in self.views[view].get(kind, []):
+                yield kind, definition
+
+    def definition(self, view: str, name: str, kind: str = "") -> tuple[str, dict[str, Any]]:
+        """A field's kind and definition, or empty ones when `view` has no such field: the
+        dimension group's of that name for `kind` `dimension_groups`, else any other field's."""
+        if kind == "dimension_groups":
+            group = self.groups.get((view, name))
+            return (kind, group) if group else ("", {})
+        return self.definitions.get((view, name), ("", {}))
+
+    def result(self, view: str, name: str, kind: str = "") -> _Result:
+        """The field's result, a dimension group's for `kind` `dimension_groups`, see
+        `definition`."""
+        key = (view, name, kind == "dimension_groups")
+        if key not in self.results:
+            try:
+                self.results[key] = self.convert(view, *self.definition(view, name, kind))
+            except _Skip as skip:
+                self.results[key] = skip
+        return self.results[key]
+
+    def convert(self, view: str, kind: str, definition: dict[str, Any]) -> exp.Expr | str:
+        match kind:
+            case "filters" if "sql" in definition:
+                return self.filter_sql(view, definition["sql"])
+            # Parameters and filters without SQL stay in Looker as input declarations.
+            case "parameters" | "filters":
+                return ""
+            case "measures":
+                return self.measure(view, definition)
+            case "dimensions" if "value_of" in definition:
+                return self.value(view, definition)
+            case _:
+                return self.dimension(view, definition, self.reference)
+
+    def value(self, view: str, definition: dict[str, Any]) -> exp.Expr:
+        """A measure's hidden value, see `lookml_measure`, with the measure's filters on other
+        views' fields when it folds them, read through the relationships as its metric reads them."""
+        sql = self.dimension(view, definition, self.reference)
+        measure_name = definition["value_of"]
+        if self.crossing.get((view, measure_name)) != "fold":
+            return sql
+        # Only the explores converting the measure read the value, so they agree on its fields.
+        if isinstance(skip := self.result(view, measure_name), _Skip):
+            raise skip
+        _, measure = self.definition(view, measure_name)
+        conditions = [
+            _condition(self.reference(view, target, field_name), value, self.datatype(name))
+            for name, value in self.filters(view, measure)
+            for target, _, field_name in [name.rpartition(".")]
+            if target != view
+        ]
+        return exp.case().when(exp.and_(*conditions), sql).else_(exp.null())
+
+    def measure(self, view: str, definition: dict[str, Any]) -> exp.Expr:
+        measure_type = definition["type"]
+        distinct_key = None
+        if measure_type in _DISTINCT_AGGREGATES:
+            # Each dataset aggregates at its key's grain before it joins, which is the dedupe
+            # Looker does on the primary key; any other key dedupes within the view.
+            if "sql_distinct_key" in definition and not (
+                self.key(view) and self.is_primary_key(view, definition["sql_distinct_key"])
+            ):
+                distinct_key = self.translate(view, definition["sql_distinct_key"], self.reference)
+            elif not self.key(view):
+                raise _Skip(f"{measure_type} without a primary key")
+            measure_type = measure_type.removesuffix("_distinct")
+        aggregate = _AGGREGATES.get(measure_type)
+        if measure_type == "median" and self.dialect != _BIGQUERY:
+            aggregate = lambda sql: exp.Median(this=sql)  # noqa: E731
+        if aggregate is None:
+            raise _Skip(f"measure type {definition['type']}")
+        sql = (
+            self.translate(view, definition["sql"], self.reference)
+            if "sql" in definition
+            else exp.Literal.number(1)
+        )
+        conditions = [
+            _condition(self.reference(view, *name.rsplit(".", 1)), value, self.datatype(name))
+            for name, value in self.filters(view, definition)
+        ]
+        if conditions:
+            sql = exp.case().when(exp.and_(*conditions), sql).else_(exp.null())
+        if distinct_key is not None:
+            # Looker counts each key's value once, taking it to be the same on all its rows.
+            sql = exp.Per(this=exp.func("MAX", sql), expressions=[distinct_key])
+        return aggregate(sql)
+
+    def is_primary_key(self, view: str, sql: str) -> bool:
+        """Whether `sql` is the SQL of the view's primary key, e.g. `${id}` or `${TABLE}.id`."""
+
+        def own_columns(_: str, target: str, name: str) -> exp.Expr:
+            # Another view's field keeps its view, as its columns can share the key's name.
+            if target != view:
+                return exp.column(name, target)
+            return self.expand(target, name, own_columns)
+
+        primary_key = next(
+            definition
+            for kind, definition in self.fields(view)
+            if kind == "dimensions" and definition.get("primary_key") == "yes"
+        )
+        return self.translate(view, sql, own_columns) == self.dimension(
+            view, primary_key, own_columns
+        )
+
+    def dimension(
+        self,
+        view: str,
+        definition: dict[str, Any],
+        resolve: _Resolve,
+        *,
+        convert_timezone: bool = True,
+    ) -> exp.Expr:
+        """A dimension's SQL as Looker renders it: a `case` one as a CASE, a `date` one as a
+        DATE, and a dimension group's as a DATETIME, in the timezone when it converts."""
+        if "case" in definition:
+            lookml_case = definition["case"]
+            if "else" not in lookml_case:
+                raise _Skip("case without else")
+            sql_case = exp.case()
+            for when in lookml_case["whens"]:
+                sql_case = sql_case.when(
+                    self.translate(view, when["sql"], resolve), exp.Literal.string(when["label"])
+                )
+            return sql_case.else_(exp.Literal.string(lookml_case["else"]))
+        if "sql" not in definition:
+            raise _Skip("dimension without sql")
+        sql = self.translate(view, str(definition["sql"]), resolve)
+        # A date Looker converts stays a time, so Looker can take its date in the timezone.
+        if definition.get("type") == "date" and not (
+            self.looker_converts and self.converts(definition)
+        ):
+            return _TIMEFRAMES["date"](sql)
+        if definition.get("type") in ("date", "time"):
+            # Without a timezone on the connection, Looker converts nothing, so converting here
+            # matches what Looker renders. Otherwise the time is one without a timezone, e.g.
+            # BigQuery's DATETIME or Snowflake's TIMESTAMP_NTZ.
+            if convert_timezone and self.converts(definition) and not self.looker_converts:
+                return self.convert_tz(sql)
+            return exp.cast(sql, "DATETIME", dialect=_BIGQUERY)
+        return sql
+
+    def converts(self, definition: dict[str, Any]) -> bool:
+        """Whether Looker converts a time field: a dimension group or a date that doesn't opt
+        out, and never a `datatype: date`."""
+        return bool(
+            self.timezone
+            and definition.get("type") in ("time", "date")
+            and definition.get("convert_tz") != "no"
+            and definition.get("datatype") != "date"
+        )
+
+    def convert_tz(self, sql: exp.Expr) -> exp.Expr:
+        """A UTC time as a DATETIME in the timezone, i.e. a time without one."""
+        assert self.timezone is not None
+        zone = exp.Literal.string(self.timezone)
+        if self.dialect == _BIGQUERY:
+            return exp.func("DATETIME", sql, zone, dialect=_BIGQUERY)
+        return exp.ConvertTimezone(
+            source_tz=exp.Literal.string("UTC"), target_tz=zone, timestamp=sql
+        )
+
+    @staticmethod
+    def filters(view: str, measure: dict[str, Any]) -> list[tuple[str, str]]:
+        """A measure's `filters`, in either form: `{field, value}` or `[field: value, ...]`, by
+        the field's name in the explore, e.g. `revenue.tier`, and once each, as LookML can state
+        a filter in both."""
+        # Looker only filters the measures that aggregate.
+        if measure.get("type") == "number":
+            return []
+        filters = []
+        for entry in measure.get("filters__all", []):
+            match entry:
+                case {"field": name, "value": value}:
+                    filters.append((name, value))
+                case list():
+                    filters.extend(pair for item in entry for pair in item.items())
+        # Looker reads an empty value as any value.
+        return list(
+            dict.fromkeys(
+                (name if "." in name else f"{view}.{name}", value)
+                for name, value in filters
+                if value
+            )
+        )
+
+    def datatype(self, name: str) -> str:
+        """The type of the field a filter names, e.g. `accounts.region`: a dimension's, or `date`
+        for a dimension group's timeframe, e.g. `accounts.closed_quarter`."""
+        view, _, field_name = name.rpartition(".")
+        kind, definition = self.definition(view, field_name)
+        match kind:
+            case "dimensions":
+                return str(definition.get("type", "string"))
+            case "measures":
+                return "measure"
+        return "date"
+
+    def translate(self, view: str, sql: str, resolve: _Resolve) -> exp.Expr:
+        """Parses LookML `sql` into an expression on `view`'s dataset: its `${TABLE}.col` is the
+        column, its parameters and query flags placeholders, e.g. `:since`, an `if` on flags a
+        CASE, and a reference what `resolve` makes of it."""
+        if any(
+            self.definition(view, name)[1].get("type") == "unquoted"
+            for name in _PARAMETER.findall(sql)
+        ):
+            raise _Skip("unquoted parameter substitution")
+        sql = _PARAMETER_VALUE.sub(lambda match: f":{_value_flag(match)}", sql)
+        sql = _QUERY_FLAG.sub(lambda match: f":{_flag(match)}", _PARAMETER.sub(r":\1", sql))
+        # Each reference and `if`, by the placeholder standing in for it while the SQL parses.
+        nodes: dict[str, exp.Expr] = {}
+
+        def stand_in(node: exp.Expr) -> str:
+            name = _PLACEHOLDER.format(len(nodes))
+            nodes[name] = node
+            return f":{name}"
+
+        def flag_if(match: re.Match[str]) -> str:
+            # Liquid has no precedence, and reads `a and b or c` as `a and (b or c)`.
+            *rest, last = re.split(r"\s+(and|or)\s+", match[1])
+            condition: exp.Expr = exp.var(last)
+            for operand, connective in reversed(list(zip(rest[::2], rest[1::2], strict=True))):
+                combine = exp.and_ if connective == "and" else exp.or_
+                condition = combine(exp.var(operand), condition)
+            then, otherwise = (
+                self.translate(view, branch, resolve) for branch in match.groups()[1:]
+            )
+            return stand_in(exp.case().when(condition, then).else_(otherwise))
+
+        def reference(match: re.Match[str]) -> str:
+            return stand_in(resolve(view, *_target(view, match)))
+
+        sql = _FLAG_IF.sub(flag_if, sql)
+        if _LIQUID.search(sql):
+            raise _Skip("Liquid")
+        # A column stands in too, so one named like a keyword, e.g. `end`, parses.
+        sql = _TABLE_COLUMN.sub(lambda match: stand_in(exp.column(self.column(match[1]))), sql)
+        sql = _REF.sub(reference, sql)
+        try:
+            parsed = sqlglot.parse_one(
+                _calls_apart(sql, self.functions, self.dialect), read=self.dialect
+            )
+        except SqlglotError:
+            raise _Skip("SQL it can't parse") from None
+        names = {placeholder.name for placeholder in parsed.find_all(exp.Placeholder)}
+        # A stand-in the SQL doesn't read as a placeholder, e.g. in a string, can't be replaced.
+        if not nodes.keys() <= names:
+            raise _Skip("SQL it can't parse")
+        # Parameters stay as the fragment reads them, e.g. `:since`, rather than BigQuery's `@since`.
+        return exp.replace_placeholders(
+            parsed, **{name: nodes.get(name, exp.var(f":{name}")) for name in names}
+        ).transform(self.inline_call)
+
+    def inline_call(self, node: exp.Expr) -> exp.Expr:
+        """
+        A call of a function an explore's `sql_preamble` defines, which the semantic layer
+        doesn't run, as the function's body on the call's arguments, cast to the parameters' types
+        and the result to the function's, as the warehouse coerces them. A call in the body inlines
+        too.
+        """
+        if not (isinstance(node, exp.Anonymous) and node.name.startswith(_PREAMBLE_CALL)):
+            return node
+        function = self.functions[node.name.removeprefix(_PREAMBLE_CALL).upper()]
+        if isinstance(function, str):
+            raise _Skip(f"calls {function}")
+        name = function.this.this.name.removeprefix(_PREAMBLE_CALL)
+        parameters = function.this.expressions
+        if len(node.expressions) != len(parameters):
+            raise _Skip(f"calls {name} with {len(node.expressions)} arguments")
+        # A function's parameters' names are case-insensitive, e.g. BigQuery's and Snowflake's.
+        arguments = {
+            parameter.name.lower(): argument
+            if parameter.args["kind"].is_type(exp.DataType.Type.VARIANT)
+            else exp.cast(argument, parameter.args["kind"])
+            for parameter, argument in zip(
+                parameters, cast(list[exp.Expr], node.expressions), strict=True
+            )
+        }
+
+        # A parameter's name can also be a subquery's alias, e.g. `UNNEST(x) AS x`, or qualify a
+        # struct's field, e.g. `s.v`, which a call's arguments don't replace.
+        aliases = {
+            name.name.lower()
+            for alias in function.expression.find_all(exp.TableAlias)
+            for name in [alias.this, *alias.columns]
+            if name
+        }
+        tables = {column.table.lower() for column in function.expression.find_all(exp.Column)}
+        if (aliases | tables) & arguments.keys():
+            raise _Skip(f"calls {name}, whose body names a table like a parameter")
+
+        def argument(part: exp.Expr) -> exp.Expr:
+            if not (
+                isinstance(part, exp.Column) and not part.table and part.name.lower() in arguments
+            ):
+                return part
+            value = arguments[part.name.lower()]
+            # A warehouse reads no outer aggregate in a subquery, e.g. `ARRAY_AGG(x)` in
+            # `(SELECT AVG(n) FROM UNNEST(ARRAY_AGG(x)) AS n)`, while a call aggregates it first.
+            if value.find(exp.AggFunc) and part.find_ancestor(exp.Query):
+                raise _Skip(f"calls {name}, whose body reads an aggregate in a subquery")
+            return value.copy()
+
+        body = cast(exp.Expr, function.expression).transform(argument)
+        if returns := function.find(exp.ReturnsProperty):
+            body = exp.cast(body, returns.this)
+        try:
+            inlined: exp.Expr = body.transform(self.inline_call)
+        except RecursionError:
+            raise _Skip(f"calls {name}, which calls itself") from None
+        return inlined
+
+    def column(self, text: str) -> str:
+        """The name of the column `${TABLE}.<text>` reads, see `_column_name`."""
+        name = _column_name(text, self.dialect)
+        if name is None:
+            raise _Skip("reads a column whose name is case-sensitive")
+        return name
+
+    def filter_sql(self, view: str, sql: str) -> str:
+        """A `filter` field's SQL as the converted LookML writes it, with its columns and
+        references read by their views' names. Looker renders its `{% condition %}` into SQL,
+        so it stays a template."""
+        sql = _TABLE_COLUMN.sub(
+            lambda match: _path([*self.lookml_path(view), self.column(match[1])]).sql(
+                _LOOKML_DIALECT
+            ),
+            sql,
+        )
+
+        def reference(match: re.Match[str]) -> str:
+            return self.path(*_target(view, match)).sql(_LOOKML_DIALECT)
+
+        return _REF.sub(reference, sql)
+
+    def joined_names(self, view: str) -> set[str]:
+        """The names of what the explore joins, when `view` is its base."""
+        if view != self.base:
+            return set()
+        return {*self.paths, *self.relationships.values()} - {self.base}
+
+    def calculation(self, view: str, kind: str, name: str) -> str:
+        """The dataset field a LookML field converts to, see `_normalized`, renamed when it would
+        shadow a column, or, e.g. `orders__users`, a view the explore joins, as the relationship to
+        it and its role are named like it."""
+        field_name = _normalized(name, self.dialect)
+        if field_name in self.renamed.get(view, set()) | self.joined_names(view):
+            return f"{view}__{field_name}"
+        if kind == "dimensions" and _is_column(self.result(view, name), field_name):
+            return field_name
+        calculation = (
+            _normalized(f"{name}_raw", self.dialect) if kind == "dimension_groups" else field_name
+        )
+        if calculation in self.columns[view]:
+            return f"{calculation}_{kind.removesuffix('s')}"
+        return calculation
+
+    def name(self, view: str, name: str) -> tuple[str, dict[str, Any], str, _Template]:
+        """The kind and definition of the field a reference reads, its calculation, and the
+        template applied to it. As in Looker, `${created}` reads a dimension, and `${created_date}`
+        a dimension group's timeframe, even beside a dimension `created`."""
+        kind, definition = self.definition(view, name)
+        template = _TIMEFRAMES["raw"]
+        if kind not in ("dimensions", "measures"):
+            group, _, timeframe = name.rpartition("_")
+            kind, definition = self.definition(view, group, "dimension_groups")
+            if not kind or timeframe not in _TIMEFRAMES:
+                raise _Skip("references a field that isn't a dimension or measure")
+            name, template = group, _TIMEFRAMES[timeframe]
+        if isinstance(self.result(view, name, kind), _Skip):
+            raise _Skip("references a skipped field")
+        # Looker's own model also converts the times other fields' SQL reads. That SQL runs here,
+        # out of the connection's reach, so it converts here, while the time field itself stays UTC
+        # for Looker. A date's field is its time too, see `dimension`; a `raw` one never converts.
+        if self.looker_converts and self.converts(definition):
+            if definition.get("type") == "date":
+                template = _TIMEFRAMES["date"]
+            if template is not _TIMEFRAMES["raw"]:
+                timeframe_template = template
+                template = lambda sql: timeframe_template(  # noqa: E731
+                    self.convert_tz(
+                        exp.func("TIMESTAMP", sql, dialect=_BIGQUERY)
+                        if self.dialect == _BIGQUERY
+                        else sql
+                    )
+                )
+        return kind, definition, self.calculation(view, kind, name), template
+
+    def reference(self, view: str, target: str, name: str) -> exp.Expr:
+        """A reference by name, through the relationships from `view` to `target`."""
+        prefix = self.paths[view]
+        path = self.paths.get(target)
+        if target == self.base and view in self.back:
+            kind, definition, calculation, template = self.name(target, name)
+            # Only a dimension on the base's own columns: a measure read for each of the view's
+            # rows would count its base row as many times.
+            if kind != "measures" and all(
+                _reads_own_view(self.views[target], sql) for sql in _sqls(definition)
+            ):
+                return template(_path([self.back[view], calculation]))
+        if path is None or path[: len(prefix)] != prefix:
+            raise _Skip("references a view it doesn't join")
+        _, _, calculation, template = self.name(target, name)
+        return template(_path([*self.relationship_path(path[len(prefix) :]), calculation]))
+
+    def relationship_name(self, view: str) -> str:
+        return self.relationships.get(view, view)
+
+    def relationship_path(self, views: list[str]) -> list[str]:
+        return [self.relationship_name(view) for view in views]
+
+    def dataset_name(self, view: str) -> str:
+        """A copy reads the dataset of the view it copies, which has the same fields."""
+        return self.copied.get(view, view)
+
+    def path(self, view: str, name: str) -> exp.Expr:
+        """A reference as the converted LookML writes it, e.g. `accounts.account_facts.region`."""
+        _, _, calculation, template = self.name(view, name)
+        return template(_path([*self.lookml_path(view), calculation]))
+
+    def lookml_path(self, view: str) -> list[str]:
+        """How the converted LookML reads a view from the base dataset: the base by its name, a
+        joined view through its relationships, e.g. `accounts.account_facts`."""
+        return [view] if view == self.base else self.relationship_path(self.paths[view])
+
+    def inline(self, view: str, target: str, name: str) -> exp.Expr:
+        """A reference expanded to its columns, since join keys can't read calculations."""
+        return self.expand(target, name, self.inline)
+
+    def expand(self, view: str, name: str, resolve: _Resolve) -> exp.Expr:
+        """The field's SQL on its view's columns, with its references what `resolve` makes of them."""
+        kind, definition, _, template = self.name(view, name)
+        # A dimension group's raw timeframe is the UTC timestamp used as a join key. Its other
+        # timeframes follow Looker's connection-timezone conversion when Looker isn't converting.
+        raw = kind == "dimension_groups" and name.endswith("_raw")
+        return template(self.dimension(view, definition, resolve, convert_timezone=not raw))
+
+    def parameters(self, view: str) -> dict[str, tuple[str, dict[str, Any]]]:
+        """The parameters `view`'s LookML reads, by name: the Liquid Looker renders as their
+        argument, and their definition. A query flag is one too, e.g. `region_in_query` for
+        `accounts.region._in_query`, or `mode_is_include` for
+        `accounts.mode._parameter_value == 'include'`, and NULL when false."""
+        lookml = json.dumps(self.views[view])
+        # The explore reads them, so by their view, e.g. `accounts.min_employees`.
+        parameters = {
+            name: (
+                f"{{% parameter {view}.{name} %}}",
+                _parameter(self.definition(view, name)[1], self.dialect),
+            )
+            for name in _PARAMETER.findall(lookml)
+            if self.definition(view, name)[1].get("type") != "unquoted"
+        }
+        for match in _QUERY_FLAG.finditer(lookml):
+            parameters[_flag(match)] = (
+                f"{{% if {match[0]} %}}TRUE{{% else %}}NULL{{% endif %}}",
+                {"datatype": "BOOL"},
+            )
+        # Looker renders a filter's Liquid itself, see `filter_sql`.
+        for match in _PARAMETER_VALUE.finditer(json.dumps(_without(self.views[view], "filters"))):
+            target, name, value = match[1] or view, match[2], match[3]
+            condition = f"{target}.{name}._parameter_value == '{value}'"
+            flag: dict[str, Any] = {"datatype": "BOOL"}
+            # Clients other than Looker leave it out, so it's TRUE for the parameter's default.
+            # Looker quotes a string parameter's value, e.g. `'include'`, so only an unquoted one's
+            # can match.
+            definition = self.definition(target, name)[1]
+            if definition.get("type") == "unquoted" and definition.get("default_value") == value:
+                flag["default"] = "TRUE"
+            parameters[_value_flag(match)] = (
+                f"{{% if {condition} %}}TRUE{{% else %}}NULL{{% endif %}}",
+                flag,
+            )
+        return parameters
+
+    def resolve_user_attributes(self, sql: str) -> str:
+        return _USER_ATTRIBUTE.sub(lambda match: self.user_attributes[match[1]], sql)
+
+    def calculations(self, view: str) -> dict[str, exp.Expr]:
+        calculations = {}
+        for kind, definition in self.fields(view):
+            match self.result(view, definition["name"], kind):
+                case exp.Expr() as result:
+                    calculation = self.calculation(view, kind, definition["name"])
+                    if not _is_column(result, calculation):
+                        calculations[calculation] = result
+        for join in self.joins():
+            if join["name"] != view:
+                continue
+            for match in _REF.finditer(join["sql_on"]):
+                target, name = _target(join["name"], match)
+                if target == view and (utc_raw := self.utc_raw_calculation(view, name)):
+                    calculations[utc_raw[0]] = utc_raw[1]
+        return calculations
+
+    def utc_raw_calculation(self, view: str, name: str) -> tuple[str, exp.Expr] | None:
+        """UTC SQL for a parameterized field that references a converting raw timeframe."""
+        if self.looker_converts or not self.timezone:
+            return None
+
+        def is_converting_raw(target: str, field: str) -> bool:
+            direct_kind = self.definition(target, field)[0]
+            group, separator, timeframe = field.rpartition("_")
+            kind, definition = self.definition(target, group, "dimension_groups")
+            return (
+                direct_kind not in ("dimensions", "measures")
+                and separator == "_"
+                and timeframe == "raw"
+                and kind == "dimension_groups"
+                and self.converts(definition)
+            )
+
+        converts_raw = is_converting_raw(view, name)
+
+        def expand_reference(source: str, target: str, field: str) -> exp.Expr:
+            nonlocal converts_raw
+            if target != view:
+                return self.reference(source, target, field)
+            converts_raw = converts_raw or is_converting_raw(target, field)
+            return self.expand(target, field, expand_reference)
+
+        sql = self.expand(view, name, expand_reference)
+        if not converts_raw or not any(
+            isinstance(node, exp.Var) and node.name.startswith(":")
+            for node in sql.find_all(exp.Var)
+        ):
+            return None
+
+        occupied = set(self.columns[view])
+        for field_kind, definition in self.fields(view):
+            result = self.result(view, definition["name"], field_kind)
+            if isinstance(result, exp.Expr):
+                field_name = definition["name"]
+                occupied.update(
+                    {
+                        self.calculation(view, field_kind, field_name),
+                        _normalized(field_name, self.dialect),
+                        _normalized(f"{view}__{field_name}", self.dialect),
+                    }
+                )
+        base = _normalized(f"__metricflow_utc_{name}", self.dialect)
+        calculation, suffix = base, 1
+        while calculation in occupied:
+            suffix += 1
+            calculation = f"{base}_{suffix}"
+        return calculation, sql
+
+    def field_docs(self, view: str) -> dict[str, dict[str, Any]]:
+        """Each converted field's LookML `label` and `description`, and `meta.hidden` when Looker
+        hides it, by the name of the dataset field it converts to."""
+        docs: dict[str, dict[str, Any]] = {}
+        for kind, definition in self.fields(view):
+            if isinstance(self.result(view, definition["name"], kind), _Skip):
+                continue
+            name = self.calculation(view, kind, definition["name"])
+            docs[name] = _docs(definition)
+            # A dimension that reads its column documents it in every explore, so the views
+            # explores share agree even where one renames the field, e.g. `items__products`.
+            column = _normalized(definition["name"], self.dialect)
+            if kind == "dimensions" and _is_column(self.result(view, definition["name"]), column):
+                docs.setdefault(column, docs[name])
+        return docs
+
+    def dataset(self, view: str) -> dict[str, Any]:
+        calculations = self.calculations(view)
+        docs = self.field_docs(view)
+        definition = self.views[view]
+        source: dict[str, Any]
+        parameters = {name: parameter for name, (_, parameter) in self.parameters(view).items()}
+        if "derived_table" in definition:
+            derived_sql = definition["derived_table"]["sql"]
+            unquoted = [
+                name
+                for name in _PARAMETER.findall(derived_sql)
+                if self.definition(view, name)[1].get("type") == "unquoted"
+            ]
+            if unquoted:
+                raise ValueError(
+                    f"{view}'s derived_table uses unquoted parameter {unquoted[0]}, "
+                    "which can't be bound in source SQL"
+                )
+            sql = self.resolve_user_attributes(derived_sql)
+            sql = _QUERY_FLAG.sub(_flag, _PARAMETER.sub(r"{{ \1 }}", sql))
+            source = {"type": "sql", "sql": sql}
+        else:
+            location = self.resolve_user_attributes(definition["sql_table_name"])
+            # A dataset has one location, so the explore or a join can't read another table.
+            node = self.explore if view == self.base else self.join_by_view(view)
+            override = self.resolve_user_attributes(node.get("sql_table_name", location))
+            if override != location:
+                raise ValueError(
+                    f"{self.explore['name']} reads {view} from {override}, not {location}"
+                )
+            source = {"location": location}
+        source["columns"] = [
+            {"name": column, **docs.get(column, {})} for column in self.columns[view]
+        ]
+        return {
+            **_docs(definition, view=self.dataset_name(view)),
+            "source": source,
+            "primary_key": self.key(view),
+            "parameters": _named(parameters),
+            "calculations": [
+                {"name": name, "expr": expr.sql(self.dialect), **docs.get(name, {})}
+                for name, expr in calculations.items()
+            ],
+        }
+
+    def primary_key(self, view: str) -> str | None:
+        """The name of the view's `primary_key: yes` dimension."""
+        for kind, definition in self.fields(view):
+            if kind == "dimensions" and definition.get("primary_key") == "yes":
+                return str(definition["name"])
+        return None
+
+    def key(self, view: str) -> list[str]:
+        """The field of the view's `primary_key: yes` dimension, or none when it's skipped."""
+        name = self.primary_key(view)
+        if name is None or isinstance(self.result(view, name), _Skip):
+            return []
+        return [self.calculation(view, "dimensions", name)]
+
+    def join(self, join: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """
+        Bind parent expressions to the joined dataset's columns or key condition.
+
+        A parent field that reads the joined view, e.g. `coalesce(${TABLE}.day, ${accounts.day})`,
+        can't be a key, which reads only its own dataset: `on` reads it instead, with a key for each
+        of its columns and parameters, e.g. `coalesce(:revenue__day, day)`.
+        """
+        view = join["name"]
+        key: dict[str, exp.Expr] = {}
+
+        def add_key(name: str, expr: exp.Expr) -> exp.Expr:
+            """`:name`, or a name apart from another key's, e.g. a field and a column `day`."""
+            key_name, suffix = name, 1
+            while key.get(key_name, expr) != expr:
+                suffix += 1
+                key_name = f"{name}_{suffix}"
+            key[key_name] = expr
+            return exp.var(f":{key_name}")
+
+        def bind(_: str, target: str, name: str) -> exp.Expr:
+            if target == view:
+                sql = self.inline(view, view, name)
+                # A key's placeholders are what the relationship binds, so the joined view's own
+                # parameters stay in its calculation, which reads them.
+                if any(
+                    isinstance(node, exp.Var) and node.name.startswith(":")
+                    for node in sql.find_all(exp.Var)
+                ):
+                    field = self.name(view, name)
+                    if utc_raw := self.utc_raw_calculation(view, name):
+                        return field[3](exp.column(utc_raw[0]))
+                    return field[3](exp.column(field[2]))
+                return sql
+            host = self.parents[view]
+            if self.parents.get(target) == host:
+                # A sibling, see `sibling`, read through the relationship to it.
+                relationship = self.relationship_name(target)
+                sql = self.inline(target, target, name).transform(
+                    lambda node: (
+                        exp.column(node.name, relationship)
+                        if isinstance(node, exp.Column)
+                        else node
+                    )
+                )
+                return add_key(f"{target}__{name}", sql)
+            if target == self.parents.get(host):
+                # A view moved under its sibling, see `sibling`, reads its parent's field on it.
+                fields = dict(_equalities(self.join_by_view(host)["sql_on"], target, host) or [])
+                return add_key(f"{target}__{name}", self.inline(host, host, fields[name]))
+            joined: dict[str, exp.Expr] = {}
+
+            def read_joined(_: str, reference: str, field_name: str) -> exp.Expr:
+                if reference != view:
+                    return self.expand(reference, field_name, read_joined)
+                placeholder = _JOINED_PLACEHOLDER.format(len(joined))
+                joined[placeholder] = self.inline(view, view, field_name)
+                return exp.var(f":{placeholder}")
+
+            sql = self.expand(target, name, read_joined)
+            if not joined:
+                # Named apart from `accounts.account_id`, which reads the joined row, NULL when
+                # the join doesn't match.
+                return add_key(f"{target}__{name}", sql)
+
+            def bind_parent(node: exp.Expr) -> exp.Expr:
+                # The joined dataset has neither the parent's columns nor its parameters, e.g.
+                # `:since`.
+                if isinstance(node, exp.Column):
+                    return add_key(f"{target}__{node.name}", node.copy())
+                # A parameter is `:since`; a bare `Var` is a keyword, e.g. `MONTH`.
+                parameter = node.name.removeprefix(":") if isinstance(node, exp.Var) else None
+                if parameter and parameter != node.name and parameter not in joined:
+                    return add_key(f"{target}__{parameter}", node.copy())
+                return node
+
+            sql = sql.transform(bind_parent)
+            return sql.transform(
+                lambda node: (
+                    joined.get(node.name.removeprefix(":"), node)
+                    if isinstance(node, exp.Var)
+                    else node
+                )
+            )
+
+        on = self.translate(view, join["sql_on"], bind)
+        relationship_key = [
+            {"name": name, "expr": expr.sql(self.dialect)} for name, expr in key.items()
+        ]
+        many = _relationship(join) in ("one_to_many", "many_to_many")
+        if many and not self.key(view):
+            raise _Skip(f"{_relationship(join)} join on a primary key that doesn't convert")
+        return {"on": on.sql(self.dialect), "many": many}, relationship_key
+
+    def join_by_view(self, view: str) -> dict[str, Any]:
+        return next(join for join in self.joins() if join["name"] == view)
+
+    def joins_by_view(self) -> dict[str, tuple[dict[str, Any], list[dict[str, Any]]]]:
+        """Each joined view's `join`; one that can't convert fails the explore."""
+        joins = {}
+        for join in self.joins():
+            try:
+                joins[join["name"]] = self.join(join)
+            except _Skip as skip:
+                raise ValueError(f"{self.explore['name']}'s join {join['name']}: {skip}") from None
+        return joins
+
+    def reach(self, view: str, targets: set[str]) -> str | None:
+        """How the explore joins `targets` beneath `view`: `to_one` when only through to-one
+        joins, else `to_many`, or None when it doesn't join them all beneath it."""
+        prefix = self.paths[view]
+        joined = []
+        for target in targets:
+            path = self.paths.get(target)
+            if path is None or path[: len(prefix)] != prefix:
+                return None
+            joined += path[len(prefix) :]
+        if all(
+            _relationship(self.join_by_view(name)) in ("many_to_one", "one_to_one")
+            for name in joined
+        ):
+            return "to_one"
+        return "to_many"
+
+    def lists(self, view: str, name: str) -> bool:
+        """Whether the explore lets a query read `view`'s field `name`: its join's `fields:` list
+        it, or there's none."""
+        join = next((join for join in self.joins() if join["name"] == view), None)
+        if join is None or "fields" not in join:
+            return True
+        names = {d["name"] for kind, d in self.fields(view) if kind != "dimension_groups"}
+        sets = {entry["name"]: entry["fields"] for entry in self.views[view].get("sets", [])}
+        return name in _selected_fields(view, join["fields"], names, sets)
+
+    def skipped(self) -> dict[str, list[str]]:
+        skipped: dict[str, list[str]] = {}
+        for view in self.paths:
+            for kind, definition in self.fields(view):
+                result = self.result(view, definition["name"], kind)
+                if isinstance(result, _Skip):
+                    skipped.setdefault(str(result), []).append(f"{view}.{definition['name']}")
+        # A measure's hidden value reads the measure's SQL, so it's reported with the measure.
+        return {
+            reason: [
+                name
+                for name in names
+                if not (name.endswith("_value") and name.removesuffix("_value") in names)
+            ]
+            for reason, names in skipped.items()
+        }
+
+    def prune(self, view: str, entries: list[str]) -> list[str]:
+        """Drops references to skipped fields from a list of field references."""
+
+        def is_skipped(entry: str) -> bool:
+            target, _, name = entry.lstrip("-").rpartition(".")
+            key = (target or view, name)
+            # A bare name is the dimension's, else a dimension group's of that name.
+            group = key not in self.definitions and key in self.groups
+            return isinstance(self.results.get((*key, group)), _Skip)
+
+        return [entry for entry in entries if not is_skipped(entry)]
+
+    def prune_lists(self, view: str, node: dict[str, Any]) -> dict[str, Any]:
+        return {
+            key: self.prune(view, value) if key in _FIELD_LISTS else value
+            for key, value in node.items()
+        }
+
+    def sql_table_name(self, catalog: str) -> str:
+        """`metrics.public.revenue(since => {% parameter revenue.since %})`, the explore's base
+        dataset, which reads the joined views through its relationships."""
+        arguments = [
+            exp.Kwarg(this=exp.to_identifier(name), expression=exp.var(argument))
+            for view in self.paths
+            for name, (argument, _) in self.parameters(view).items()
+        ]
+        dataset = exp.to_identifier(self.dataset_name(self.base))
+        table = exp.Table(
+            this=exp.Anonymous(this=dataset, expressions=arguments) if arguments else dataset,
+            db=exp.to_identifier(DEFAULT_NAMESPACE),
+            catalog=exp.to_identifier(catalog),
+        )
+        # Named, and quoted, as a table is, rather than as a function, e.g. `REVENUE(...)`.
+        return table.sql(_LOOKML_DIALECT, normalize_functions=False)
+
+    def lookml_view(self, view: str) -> dict[str, Any]:
+        converted: dict[str, Any] = {"name": view}
+        for kind, declared in self.fields(view):
+            name = declared["name"]
+            if isinstance(self.result(view, name, kind), _Skip):
+                continue
+            definition = self.prune_lists(view, declared)
+            path = _path([*self.lookml_path(view), self.calculation(view, kind, name)])
+            match kind:
+                case "dimensions" | "dimension_groups":
+                    definition.pop("case", None)
+                    definition.pop("value_of", None)
+                    definition["sql"] = path.sql(_LOOKML_DIALECT)
+                case "measures" if (
+                    f"{view}.{name}" in self.native
+                    and (measure := self.lookml_measure(view, definition)) is not None
+                ):
+                    definition = measure
+                case "measures":
+                    filters = self.filters(view, definition)
+                    definition = {
+                        **_without(definition, "filters__all"),
+                        "type": "number",
+                        "sql": exp.func("AGG", path).sql(_LOOKML_DIALECT),
+                    }
+                    # The drill link only exists with drill fields, and a measure's own `html`
+                    # is kept.
+                    if filters and definition.get("drill_fields") and "html" not in definition:
+                        definition["html"] = _drill_html(filters)
+                case "filters" if "sql" in definition:
+                    definition["sql"] = self.result(view, name)
+            converted.setdefault(kind, []).append(definition)
+        sets = [self.prune_lists(view, s) for s in self.views[view].get("sets", [])]
+        if sets:
+            converted["sets"] = sets
+        return converted
+
+    def lookml_measure(self, view: str, definition: dict[str, Any]) -> dict[str, Any] | None:
+        """
+        A `native` measure, which a dashboard's custom measure is built on, with its Looker type
+        over its value's hidden dimension, e.g. `type: sum` over `annual_revenue_value`: Looker
+        filters a custom measure only on a measure it aggregates itself, and refuses or silently
+        drops the filter on a `number`. Looker then writes a plain aggregate, e.g.
+        `SUM(revenue.annual_revenue_value)`, deduped with symmetric aggregates across joins, and
+        applies its filters. A count counts the view's primary key, as Looker does across a join,
+        and a distinct measure keyed on the primary key keeps its type and key, as the converted
+        view has that key too.
+
+        A filter on another view's field, see `_crossing`, keeps the type only over the value the
+        conversion adds. It folds into the value when that view is joined to-one, as the value
+        then reads one row of it, and the drill link carries it. Else it stays for Looker to apply
+        through its join, when every explore that lets a query read the measure joins that view
+        beneath the measure's view, as its metric reads it.
+
+        None for any other measure, which stays a `number` over its metric, or a sum or average on
+        a view whose primary key is skipped.
+        """
+        # The conversion adds a value only for a measure it reads, and a distinct measure's only
+        # when it's keyed on the primary key, see `_convert`.
+        generated = (
+            self.definition(view, _value_name(definition["name"]))[1].get("value_of")
+            == definition["name"]
+        )
+        measure_type = definition.get("type")
+        if measure_type in _DISTINCT_AGGREGATES and generated and self.key(view):
+            measure_type = measure_type.removesuffix("_distinct")
+        match measure_type:
+            case "count" if (key := self.primary_key(view)) and self.key(view):
+                measure = {**definition, "type": "count_distinct", "sql": f"${{{key}}}"}
+            # Looker dedupes a sum or an average across joins on the view's primary key, which
+            # the converted view lacks when its key is skipped, so those stay metrics.
+            case "sum" | "average" if self.primary_key(view) and not self.key(view):
+                return None
+            case measure_type if measure_type in _VALUE_TYPES:
+                value = _value_name(definition["name"])
+                # The view's own dimension of that name, unless it's the measure's SQL, reads
+                # something else, see `convert`.
+                found, dimension = self.definition(view, value)
+                if (
+                    not found
+                    or dimension.get("sql") != definition.get("sql")
+                    or isinstance(self.result(view, value), _Skip)
+                ):
+                    return None
+                measure = {**definition, "sql": f"${{{value}}}"}
+            case _:
+                return None
+        filters = self.filters(view, definition)
+        own = [(name, value) for name, value in filters if name.rpartition(".")[0] == view]
+        if len(own) == len(filters):
+            return measure
+        # A view's own dimension named like the value can read the SQL differently, e.g. as a
+        # date, where filtering it here differs from the metric.
+        if not generated:
+            return None
+        match self.crossing.get((view, definition["name"])):
+            case "fold":
+                measure = _without(measure, "filters__all")
+                if own:
+                    measure["filters__all"] = [[{name: value} for name, value in own]]
+                if measure.get("drill_fields") and "html" not in measure:
+                    measure["html"] = _drill_html([f for f in filters if f not in own])
+                return measure
+            case "native":
+                return measure
+            case _:
+                return None
+
+    def custom_measure(self, custom: _Custom, case_sensitive: bool) -> dict[str, Any]:
+        """A dashboard's custom measure on a native measure as a `number` over its metric,
+        filtered as Looker filters it, e.g. `AGG(opportunities.amount) FILTER (WHERE ...)`."""
+        view, name, definition, _ = self.operand(custom.field["based_on"])
+        if self.lookml_measure(view, definition) is None:
+            raise _Skip("custom measure on a measure Looker doesn't aggregate")
+        if custom.field.get("type") != definition.get("type"):
+            raise _Skip("custom measure of another type than its measure's")
+        if isinstance(self.result(view, name, "measures"), _Skip):
+            raise _Skip("custom measure on a skipped measure")
+        join = next((join for join in self.joins() if join["name"] == view), {})
+        if not all(_lists_view(node.get("fields"), view) for node in (self.explore, join)):
+            raise _Skip("custom measure on a view whose fields the explore lists")
+        timezone = custom.timezone or self.timezone
+        conditions = [
+            self.custom_condition(field, str(value), case_sensitive, timezone)
+            for field, value in (custom.field.get("filters") or {}).items()
+            if value is not None and value != ""
+        ]
+        if custom.field.get("filter_expression"):
+            conditions.append(self.expression(custom.field["filter_expression"], timezone))
+        # Its metric matches its measure's string filters regardless of case, as Looker does only
+        # where they aren't case sensitive.
+        for filtered, _ in self.filters(view, definition):
+            if self.datatype(filtered) == "string" and not self.lowers(filtered, case_sensitive):
+                raise _Skip("custom measure on a measure filtered case sensitively")
+        # Looker joins the views its filters read, and their joins' `sql_where` then filters the
+        # tile's other fields too, where its SQL reads them through relationships without.
+        read = {name.rpartition(".")[0] for name in custom.field.get("filters") or {}}
+        read |= set(re.findall(r"\$\{(\w+)\.", custom.field.get("filter_expression") or ""))
+        joins = {join["name"]: join for join in self.joins()}
+        through = {joined for name in read for joined in self.paths.get(name, [])}
+        for joined in through - set(self.paths[view]):
+            if joins[joined].get("sql_where") or self.inner_join_where(joins[joined]):
+                raise _Skip("custom measure filter on a join that drops rows")
+        sql: exp.Expr = exp.func("AGG", self.path(view, name))
+        if conditions:
+            sql = exp.Filter(this=sql, expression=exp.Where(this=exp.and_(*conditions)))
+        # Without a format of its own, it takes its measure's.
+        formats = ("value_format", "value_format_name")
+        formatted = custom.field if any(custom.field.get(key) for key in formats) else definition
+        return {
+            "name": custom.field["measure"],
+            **({"label": custom.field["label"]} if custom.field.get("label") else {}),
+            **{key: formatted[key] for key in formats if formatted.get(key)},
+            "type": "number",
+            "sql": sql.sql(_LOOKML_DIALECT),
+        }
+
+    def operand(self, field: str) -> tuple[str, str, dict[str, Any], str]:
+        """A field a custom measure reads, e.g. `orders.closed_month`: its view, name, definition
+        and a dimension group's timeframe."""
+        view, _, name = field.rpartition(".")
+        kind, definition = self.definition(view, name)
+        group, _, timeframe = name.rpartition("_")
+        if not kind:
+            kind, definition = self.definition(view, group, "dimension_groups")
+            if timeframe not in (definition.get("timeframes") or _DEFAULT_TIMEFRAMES):
+                kind = ""
+        if not kind:
+            raise _Skip("custom measure on a field it can't read")
+        return view, name, definition, timeframe if kind == "dimension_groups" else ""
+
+    def custom_condition(
+        self, field: str, value: str, case_sensitive: bool, timezone: str | None
+    ) -> exp.Expr:
+        view, name, definition, timeframe = self.operand(field)
+        datatype, column = self.datatype(field), self.path(view, name)
+        if datatype == "date" and (days := _DATE_RANGE.fullmatch(value)):
+            ends = [date(*map(int, days.groups()[i : i + 3])) for i in (0, 3)]
+            # Looker filters a time it shows unconverted, e.g. in UTC, from the days' midnights
+            # in the query's timezone.
+            if (
+                timeframe == "date"
+                and definition.get("convert_tz") == "no"
+                and self.converts({**definition, "convert_tz": "yes"})
+                and _is_zone(timezone)
+            ):
+                moment = self.timeframe(view, definition, "raw")
+                low, high = (_utc(day, timezone) for day in ends)
+            else:
+                moment = self.day(field, timezone, filtered=True)
+                low, high = (exp.cast(exp.Literal.string(str(day)), "DATE") for day in ends)
+            return exp.and_(moment >= low, moment < high)
+        if datatype != "string" or value.lower() in ("null", "-null"):
+            return _condition(column, value, datatype)
+        if not _EXACT_VALUES.fullmatch(value) or re.search(r"\b(?i:null|empty)\b", value):
+            raise _Skip("custom measure filter on a string it can't translate")
+        lower = self.lowers(field, case_sensitive)
+        text = (lambda node: exp.func("LOWER", node)) if lower else (lambda node: node)
+        values = re.findall(_EXACT_VALUE, value.removeprefix("-"))
+        matched = exp.or_(
+            *(text(column).eq(text(exp.Literal.string(v.strip('"')))) for v in values)
+        )
+        if value.startswith("-"):
+            return exp.or_(exp.not_(matched), column.is_(exp.null()))
+        return matched
+
+    def lowers(self, field: str, case_sensitive: bool) -> bool:
+        """Whether Looker matches a string field's filters regardless of case: as the field says,
+        else its explore, else the model, `case_sensitive`."""
+        _, _, definition, _ = self.operand(field)
+        sensitive = definition.get("case_sensitive", self.explore.get("case_sensitive"))
+        return not case_sensitive if sensitive is None else str(sensitive) == "no"
+
+    def timeframe(self, view: str, group: dict[str, Any], timeframe: str) -> exp.Expr:
+        """A dimension group's timeframe, unless another field takes its name."""
+        name = f"{group['name']}_{timeframe}"
+        if self.definition(view, name)[0]:
+            raise _Skip("custom measure filter on a time named like another field")
+        return self.path(view, name)
+
+    def day(self, field: str, timezone: str | None, *, filtered: bool) -> exp.Expr:
+        """The day of a time field, or a month's, unless `filtered`, in the tile's `timezone`:
+        converted to it, if Looker converts the field. A `filtered` one's days are known only then."""
+        view, name, definition, timeframe = self.operand(field)
+        timeframes = ("date",) if filtered else ("date", "month")
+        if (
+            definition.get("type") not in ("time", "date")
+            or (timeframe or "date") not in timeframes
+        ):
+            raise _Skip("custom measure filter on a time it can't read")
+        if (timezone != self.timezone) if self.converts(definition) else filtered:
+            raise _Skip("custom measure filter on a time in another timezone")
+        return self.timeframe(view, definition, "date") if timeframe else self.path(view, name)
+
+    def expression(self, text: str, timezone: str | None) -> exp.Expr:
+        """A custom measure's filter expression as SQL: only ORs of a string's first character,
+        e.g. `substring(${opportunities.stage_name},0,1) = "6"`, and of a month, e.g.
+        `extract_months(${revenue.month_month}) = 4` or `trunc_months(...) = trunc_months(now())`."""
+        text, conditions, position = _EXPRESSION_SPACE.sub(lambda m: m[1] or "", text), [], 0
+        condition = None
+        while term := _EXPRESSION_TERM.match(text, position):
+            position, condition = term.end() + 2, None
+            # Looker's substring counts from 1, as BigQuery's SUBSTR, which reads 0 as 1.
+            if (field := term["string"]) and self.datatype(field) == "string":
+                view, name, _, _ = self.operand(field)
+                char = exp.Literal.string(term["char"])
+                condition = exp.func("SUBSTR", self.path(view, name), 1, 1).eq(char)
+            elif (field := term["month"]) and 1 <= (month := int(term["number"])) <= 12:
+                day = self.day(field, timezone, filtered=False)
+                condition = exp.Extract(this=exp.var("MONTH"), expression=day).eq(month)
+            elif (field := term["current"]) and _is_zone(timezone):
+                today = exp.func("CURRENT_DATE", exp.Literal.string(timezone), dialect=_BIGQUERY)
+                condition = _month(self.day(field, timezone, filtered=False)).eq(_month(today))
+            if condition is None:
+                break
+            conditions.append(condition)
+        if condition is None or position != len(text) + 2:
+            raise _Skip("custom measure filter expression it can't translate")
+        return exp.or_(*conditions)
+
+    def lookml_explore(self, catalog: str) -> dict[str, Any]:
+        explore = {
+            **self.prune_lists(self.base, self.explore),
+            "sql_table_name": self.sql_table_name(catalog),
+        }
+        # Without its `from`: a join from another view has a converted view of its own, whose
+        # fields read the join, where `from`'s view would read the view it copies. `convert` sets
+        # `from` to a view's copy for an explore reaching it through other relationships.
+        wheres = {join["name"]: self.inner_join_where(join) for join in self.joins()}
+        inner = {view for view, where in wheres.items() if where}
+        explore["joins"] = [
+            {
+                **self.prune_lists(
+                    join["name"], _without(join, "sql_on", "sql_table_name", "from")
+                ),
+                "sql": "",
+                **wheres[join["name"]],
+                **self.required_joins(join, inner),
+            }
+            for join in self.joins()
+        ]
+        return explore
+
+    def inner_join_where(self, join: dict[str, Any]) -> dict[str, str]:
+        """
+        For an inner join, a `sql_where` that drops the rows it drops. The semantic layer joins
+        every view as a left join, where a row without a match has NULL in each of the view's
+        columns, and so in a field the join equates that reads only a column, e.g.
+        `${accounts.id} IS NOT NULL`. Looker adds `sql_where` only to queries that use the join,
+        as it adds the join itself. The join's own `sql_where` still applies.
+        """
+        if join.get("type") != "inner":
+            return {}
+        view = join["name"]
+        for name in _equated_fields(join["sql_on"], self.parents[view], view):
+            # A timeframe reads its dimension group's column.
+            definition = self.name(view, name)[1]
+            if _TABLE_COLUMN.fullmatch(definition.get("sql", "")):
+                where = f"${{{view}.{name}}} IS NOT NULL"
+                if own := join.get("sql_where"):
+                    where = f"({own}) AND {where}"
+                return {"sql_where": where}
+        return {}
+
+    def required_joins(self, join: dict[str, Any], inner: set[str]) -> dict[str, list[str]]:
+        """
+        The joins a join's `sql_on` reads, and the `inner` joins its view is reached through, with
+        their `sql_where`. Looker finds them in the `sql_on`, which the converted joins don't have,
+        and would otherwise take each join to hang off the base and dedupe its sums with symmetric
+        aggregates.
+        """
+        view = join["name"]
+        reads = [_target(view, match)[0] for match in _REF.finditer(join["sql_on"])]
+        through = [parent for parent in self.paths[view][:-1] if parent in inner]
+        joins = [
+            parent
+            for parent in [*reads, *through]
+            if parent in self.paths and parent not in (view, self.base)
+        ]
+        required = list(dict.fromkeys([*join.get("required_joins", []), *joins]))
+        return {"required_joins": required} if required else {}
+
+    def skipped_joins(self) -> dict[str, list[str]]:
+        skipped: dict[str, list[str]] = {}
+        for view, reason in self.dropped.items():
+            skipped.setdefault(reason, []).append(view)
+        return skipped
+
+
+def _value_name(measure: str) -> str:
+    """The hidden dimension a measure Looker aggregates reads, see `lookml_measure`."""
+    return f"{measure}_value"
+
+
+@dataclass(frozen=True)
+class _Custom:
+    """A custom measure on a field, e.g. `revenue.total`, in a dashboard tile's query, its own or
+    one it merges, in the query's timezone. `shared` if another of the tile's fields has its name."""
+
+    dashboard: Path
+    query: dict[str, Any]
+    field: dict[str, Any]
+    timezone: str | None
+    shared: bool
+
+
+def _custom_measures(documents: dict[Path, list[dict[str, Any]]]) -> Iterator[_Custom]:
+    for dashboard, definitions in documents.items():
+        for definition in definitions:
+            for tile in definition.get("elements", []):
+                queries = [tile, *tile.get("merged_queries", [])]
+                zone = tile.get("query_timezone") or definition.get("query_timezone")
+                entries = [(q, e) for q in queries for e in q.get("dynamic_fields") or []]
+                names = Counter(
+                    e.get("measure") or e.get("dimension") or e.get("table_calculation")
+                    for _, e in entries
+                )
+                for query, entry in entries:
+                    if "measure" in entry and "based_on" in entry:
+                        own = query.get("query_timezone") or zone
+                        yield _Custom(dashboard, query, entry, own, names[entry["measure"]] > 1)
+
+
+def _field_names(view: dict[str, Any]) -> set[str]:
+    """The names a view's fields take, and their aliases, a dimension group's by its timeframes or
+    intervals, e.g. `created_date` or `days_open`."""
+    names: set[str] = set()
+    for kind in _FIELD_KINDS:
+        for definition in view.get(kind, []):
+            for name in [definition["name"], *definition.get("alias", [])]:
+                names.add(name)
+                if kind == "dimension_groups":
+                    names |= {
+                        f"{name}_{t}" for t in definition.get("timeframes") or _DEFAULT_TIMEFRAMES
+                    }
+                    names |= {
+                        f"{i}s_{name}" for i in definition.get("intervals") or _DURATION_INTERVALS
+                    }
+    return names
+
+
+def _lists_view(fields: list[str] | None, view: str) -> bool:
+    """Whether an explore's or join's `fields` list a field `view` adds."""
+    listed = fields is None or bool({"ALL_FIELDS*", f"{view}*"} & set(fields))
+    return listed and f"-{view}*" not in (fields or [])
+
+
+def _is_zone(timezone: str | None) -> bool:
+    """Whether `timezone` names a zone, rather than e.g. the viewer's, `user_timezone`."""
+    return timezone in available_timezones()
+
+
+def _utc(day: date, timezone: str | None) -> exp.Expr:
+    """`day`'s midnight in `timezone` as a UTC time without one, e.g. `2025-02-01 08:00:00`."""
+    midnight = datetime.combine(day, time(), ZoneInfo(timezone or "")).astimezone(UTC)
+    return exp.cast(
+        exp.Literal.string(f"{midnight:%Y-%m-%d %H:%M:%S}"), "DATETIME", dialect=_BIGQUERY
+    )
+
+
+def _month(day: exp.Expr) -> exp.Expr:
+    return exp.func("DATE_TRUNC", day, exp.var("MONTH"), dialect=_BIGQUERY)
+
+
+def _rename(node: dict[str, Any], renames: dict[str, str], source: dict[str, str]) -> None:
+    """Renames the custom measures a tile or query names, e.g. `pro_arr`, to the fields they
+    became, e.g. `revenue.pro_arr`, where it names fields: a merged query's source fields by
+    `source`'s."""
+
+    def field(value: Any, renames: dict[str, str] = renames) -> Any:
+        if isinstance(value, dict):
+            return {field(key, renames): item for key, item in value.items()}
+        if isinstance(value, list):
+            return [field(item, renames) for item in value]
+        name, space, rest = str(value).partition(" ")
+        return f"{renames.get(name, name)}{space}{rest}" if isinstance(value, str) else value
+
+    def expression(value: Any) -> Any:
+        rename = lambda m: f"${{{renames[m[1]]}{m[2] or ''}}}" if m[1] in renames else m[0]  # noqa: E731
+        return _EXPRESSION_FIELD.sub(rename, value) if isinstance(value, str) else value
+
+    def walk(value: Any, path: Sequence[str], rename: Callable[..., Any]) -> None:
+        for item in value if isinstance(value, list) else [value]:
+            for key in fnmatch.filter(item, path[0]) if isinstance(item, dict) else []:
+                if path[1:]:
+                    walk(item[key], path[1:], rename)
+                else:
+                    item[key] = rename(item[key])
+
+    for path in _FIELD_PATHS.split():
+        walk(node, path.split("."), field)
+    walk(node, ["join_fields", "source_field_name"], lambda value: field(value, source))
+    for path in ("dynamic_fields", "query_fields.table_calculations"):
+        walk(node, [*path.split("."), "expression"], expression)
+
+
+class _DashboardDumper(yaml.SafeDumper):
+    """Writes repeated values out in full, and quotes a string that starts like a number, e.g.
+    `1,603`, which Looker's Ruby YAML reads as one."""
+
+    def __init__(self, stream: Any, **options: Any) -> None:
+        options |= {"explicit_start": True, "sort_keys": False, "allow_unicode": True, "width": 120}
+        super().__init__(stream, **options)
+
+    @override
+    def ignore_aliases(self, data: Any) -> bool:
+        return True
+
+    @override
+    def represent_str(self, data: str) -> yaml.ScalarNode:
+        style = "'" if re.match(r"[-+.\d]", data) else None
+        return self.represent_scalar("tag:yaml.org,2002:str", data, style=style)
+
+
+_DashboardDumper.add_representer(str, _DashboardDumper.represent_str)
+
+
+def _dataset_fields(dataset: dict[str, Any]) -> Iterator[str]:
+    for members in (dataset["source"]["columns"], dataset["calculations"]):
+        yield from (cast(str, member["name"]) for member in members)
+
+
+def _selected_fields(
+    view: str, entries: list[str], all_fields: set[str], sets: dict[str, list[str]]
+) -> set[str]:
+    """Apply exclusions to the union of included fields, resolving each set in its own scope."""
+    included: set[str] = set()
+    excluded: set[str] = set()
+    if entries and all(entry.startswith("-") for entry in entries):
+        included.update(all_fields)
+    for entry in entries:
+        target, _, name = entry.removeprefix("-").rpartition(".")
+        if target and target != view:
+            continue
+        selected = excluded if entry.startswith("-") else included
+        if name == "ALL_FIELDS*":
+            selected.update(all_fields)
+        elif name.endswith("*") and name[:-1] in sets:
+            selected.update(_selected_fields(view, sets[name[:-1]], all_fields, sets))
+        else:
+            selected.add(name)
+    return included - excluded
+
+
+def _bind_join(
+    dataset: dict[str, Any],
+    relationship: dict[str, Any],
+    unique_keys: set[frozenset[str]],
+    condition_keys: dict[str, tuple[list[Any], dict[str, str]]],
+    dialect: str,
+) -> None:
+    """Bind simple equalities directly. Keep other ON predicates together on an alternate key."""
+    join = relationship.pop("join")
+    relationship["cardinality"] = "one_to_many" if join["many"] else "many_to_one"
+    on = sqlglot.parse_one(join["on"], read=dialect).unnest()
+    terms = list(on.flatten()) if isinstance(on, exp.And) else [on]
+    # The relationship binds these; any other placeholder is the target's own parameter.
+    bindings = {binding["name"] for binding in relationship["key"]}
+    direct: dict[str, str] = {}
+    conditions = []
+    for term in terms:
+        match term.unnest():
+            case (
+                exp.EQ(this=exp.Placeholder() as p, expression=exp.Column() as c)
+                | exp.EQ(this=exp.Column() as c, expression=exp.Placeholder() as p)
+            ) if (
+                not c.table
+                and p.name in bindings
+                and p.name not in direct
+                and c.name not in direct.values()
+            ):
+                direct[p.name] = c.name
+            case _:
+                conditions.append(term)
+    params = {p.name for term in conditions for p in term.find_all(exp.Placeholder)}
+    # A target-only filter belongs to this join. Bind it together with the equalities
+    # so another relationship to the same dataset cannot pick up the filter.
+    if params & direct.keys() or any(not term.find(exp.Placeholder) for term in conditions):
+        direct = {}
+        conditions = [on]
+
+    # A key used by a different explore can cover this join even when its rows fan out.
+    # In that case bind the entire predicate through its own placeholders. The target's
+    # primary key stays unbound, so the relationship counts each target row separately.
+    bound = {direct.get(part["name"], part["name"]) for part in relationship["key"]}
+    isolate = join["many"] and any(key <= bound for key in unique_keys)
+    if isolate:
+        direct = {}
+        conditions = [on]
+
+    keys = dataset.setdefault("unique_keys", [])
+
+    def key_of(predicate: exp.Expr | None) -> list[Any]:
+        key: list[Any] = list(direct.values())
+        if predicate is not None:
+            on = predicate.transform(
+                lambda node: exp.var(f":{node.name}") if isinstance(node, exp.Placeholder) else node
+            )
+            key.append({"on": on.sql(dialect)})
+            if join["many"]:
+                key.extend(field for field in dataset["primary_key"] if field not in key)
+        return key
+
+    predicate = exp.and_(*conditions) if conditions else None
+    if predicate is not None and (
+        unbound := sorted({p.name for p in predicate.find_all(exp.Placeholder)} - bindings)
+    ):
+        raise ValueError(
+            f"Join {relationship['name']}'s sql_on reads {unbound}, which the relationship "
+            "can't bind"
+        )
+    key = key_of(predicate)
+    renames = direct.copy()
+    if predicate is not None and key not in keys:
+        written = json.dumps(key)
+        if written not in condition_keys:
+            # A placeholder belongs to one condition of a dataset and is never a field's name.
+            clashing = {name.lower() for name in _dataset_fields(dataset)} | {
+                p.name.lower()
+                for other in keys
+                for part in other
+                if isinstance(part, dict)
+                for p in sqlglot.parse_one(part["on"], read=dialect).find_all(exp.Placeholder)
+            }
+            names = sorted({p.name for p in predicate.find_all(exp.Placeholder)})
+            taken = clashing | {name.lower() for name in names}
+            condition_renames: dict[str, str] = {}
+            for name in names:
+                if name.lower() in clashing:
+                    suffix = len(keys) + 2
+                    while f"{name}_{suffix}".lower() in taken:
+                        suffix += 1
+                    condition_renames[name] = f"{name}_{suffix}"
+                    taken.add(condition_renames[name].lower())
+            condition_keys[written] = (
+                key_of(
+                    predicate.transform(
+                        lambda node: (
+                            exp.Placeholder(this=condition_renames[node.name])
+                            if isinstance(node, exp.Placeholder) and node.name in condition_renames
+                            else node
+                        )
+                    )
+                ),
+                condition_renames,
+            )
+        key, condition_renames = condition_keys[written]
+        renames |= condition_renames
+    if (conditions or not join["many"]) and key != dataset["primary_key"] and key not in keys:
+        keys.append(key)
+    for binding in relationship["key"]:
+        binding["name"] = renames.get(binding["name"], binding["name"])
+    if not join["many"] and not conditions:
+        unique_keys.add(frozenset(binding["name"] for binding in relationship["key"]))
+
+
+def _key_names(key: list[Any], dialect: str) -> set[str]:
+    """The fields and placeholders of a converted key."""
+    names: set[str] = set()
+    for part in key:
+        if isinstance(part, str):
+            names.add(part)
+        else:
+            on = sqlglot.parse_one(part["on"], read=dialect)
+            names.update(placeholder.name for placeholder in on.find_all(exp.Placeholder))
+    return names
+
+
+def _split_keyless_lookups(
+    datasets: dict[str, Any],
+    measured: set[str],
+    dialect: str,
+) -> None:
+    """
+    Give a lookup of a view without a primary key a dataset of its own, keyed by that lookup, when
+    the view's first lookup wouldn't identify the rows it reaches. Looker trusts a `many_to_one`
+    join only within its explore, so a lookup one explore declares unique needn't be unique in
+    another, while a dataset's rows are counted by its first key in all of them. Only a view with
+    measures that convert counts its rows. A first key of fields counts them by those fields, so
+    a lookup on a subset of them needs no copy. A key with a condition never gives a grain to a
+    joined measure, which then fails rather than counting wrong, so a lookup with a condition
+    behind a first key with one needs no copy either, while a lookup of fields gets its own grain.
+    """
+    for name in list(datasets):
+        dataset = datasets[name]
+        if (
+            name not in measured
+            or dataset["primary_key"]
+            or len(dataset.get("unique_keys", [])) < 2
+        ):
+            continue
+        lookups: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        for parent, other in list(datasets.items()):
+            for relationship in other.get("relationships", []):
+                if relationship["target"] == name:
+                    bound = {binding["name"] for binding in relationship["key"]}
+                    key = next(k for k in dataset["unique_keys"] if _key_names(k, dialect) == bound)
+                    lookups.setdefault(json.dumps(key), []).append((parent, relationship))
+        if len(lookups) < 2:
+            continue
+        (first, *others) = lookups
+        first_key = json.loads(first)
+        first_fields = all(isinstance(part, str) for part in first_key)
+        for written in others:
+            key = json.loads(written)
+            fields = all(isinstance(part, str) for part in key)
+            if (fields and first_fields and set(key) <= set(first_key)) or not (
+                fields or first_fields
+            ):
+                continue
+            parent, relationship = lookups[written][0]
+            logger.warning(
+                "%s has no primary key and explores look it up by different keys, so each lookup "
+                "reads a copy of it: give it a primary key in LookML",
+                name,
+            )
+            copy_name = f"{name}__{parent}"
+            if copy_name in datasets:
+                copy_name = f"{copy_name}__{relationship['name']}"
+            base, suffix = copy_name, 2
+            while copy_name in datasets:
+                copy_name, suffix = f"{base}_{suffix}", suffix + 1
+            datasets[copy_name] = {**copy.deepcopy(dataset), "unique_keys": [key]}
+            for _, relationship in lookups[written]:
+                relationship["target"] = copy_name
+            dataset["unique_keys"].remove(key)
+
+
+def _crossing(converters: list[_Converter]) -> dict[tuple[str, str], str]:
+    """
+    By view and measure filtering on other views' fields, how it keeps its type across the
+    explores, see `_Converter.lookml_measure`: `fold` when every explore joining those views
+    beneath the measure's view joins them to-one, `native` when every explore that lets a query
+    read the measure joins them beneath it, or neither.
+
+    The value reads the same fields in every explore, as explores share its dataset, so it folds
+    them only when every explore can. A value named like a column reads it as is, as a folded one
+    would be renamed, see `_Converter.calculation`, onto what may be another field's name.
+    """
+    seen: dict[tuple[str, str], list[tuple[str | None, bool]]] = {}
+    columns: set[tuple[str, str]] = set()
+    for converter in converters:
+        for view in converter.paths:
+            for measure in converter.views[view].get("measures", []):
+                targets = {
+                    name.rpartition(".")[0] for name, _ in converter.filters(view, measure)
+                } - {view}
+                if targets:
+                    seen.setdefault((view, measure["name"]), []).append(
+                        (converter.reach(view, targets), converter.lists(view, measure["name"]))
+                    )
+                    if (
+                        _normalized(_value_name(measure["name"]), converter.dialect)
+                        in converter.columns[view]
+                    ):
+                        columns.add((view, measure["name"]))
+    crossing = {}
+    for key, ways in seen.items():
+        reached = [reach for reach, _ in ways if reach]
+        if reached and all(reach == "to_one" for reach in reached) and key not in columns:
+            crossing[key] = "fold"
+        elif all(reach for reach, listed in ways if listed):
+            crossing[key] = "native"
+    return crossing
+
+
+def _back_name(explore: str, view: str) -> str:
+    """The name of the explore on `view` joining `explore`'s base back, see
+    `_Converter.back_explores`."""
+    return f"{explore}__{view}"
+
+
+def _copy_name(view: str, path: tuple[str, ...]) -> str:
+    """A view's copy for explores that reach it through other relationships, named by them, e.g.
+    `accounts__contacts` for `contacts.accounts`."""
+    return "__".join([view, *(path[:-1] if path[-1] == view else path)])
+
+
+def _merge_member(collection: dict[str, Any], name: str, member: dict[str, Any]) -> None:
+    collection[name] = _merged(collection[name], member, name) if name in collection else member
+
+
+def _merged(old: dict[str, Any], new: dict[str, Any], name: str) -> dict[str, Any]:
+    merged = {**old, **new}
+    for key in merged:
+        if key in _UNITED:
+            members = {member["name"]: member for member in old.get(key, [])}
+            for new_member in new.get(key, []):
+                member = new_member
+                old_member = members.get(member["name"])
+                if key == "sets" and old_member is not None:
+                    # A field an explore skips, e.g. as it filters on a view the explore doesn't
+                    # join, is left out of its sets there, but the view, and so its sets, keep it.
+                    fields = list(dict.fromkeys([*old_member["fields"], *member["fields"]]))
+                    member = members[member["name"]] = {**member, "fields": fields}
+                if members.setdefault(member["name"], member) != member:
+                    raise ValueError(
+                        f"Explores convert `{name}.{key}.{member['name']}` differently"
+                    )
+            merged[key] = list(members.values())
+        elif old.get(key) != new.get(key):
+            raise ValueError(f"Explores convert `{name}.{key}` differently")
+    return merged
+
+
+def _extended(explores: dict[str, dict[str, Any]], explore: dict[str, Any]) -> dict[str, Any]:
+    """`explore` merged onto the explores it extends, in order, as Looker merges them: the later
+    one's parameters win, and named members, e.g. joins, merge by name."""
+    merged: dict[str, Any] = {}
+    for parents in explore.get("extends__all", []):
+        for parent in parents:
+            # Only the abstract explore itself is `extension: required`.
+            parent_explore = _without(_extended(explores, explores[parent]), "extension")
+            merged = _overridden(merged, parent_explore)
+    return _overridden(merged, _without(explore, "extends__all"))
+
+
+def _overridden(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
+    merged = {**old, **new}
+    for key, members in new.items():
+        if isinstance(members, list) and all(
+            isinstance(member, dict) and "name" in member for member in members
+        ):
+            by_name = {member["name"]: member for member in old.get(key, [])}
+            for member in members:
+                by_name[member["name"]] = {**by_name.get(member["name"], {}), **member}
+            merged[key] = list(by_name.values())
+    return merged
+
+
+def _relationship(join: dict[str, Any]) -> str:
+    return str(join.get("relationship", _DEFAULT_RELATIONSHIP))
+
+
+def _flag(match: re.Match[str]) -> str:
+    """A query flag's parameter, e.g. `region_in_query` for `accounts.region._in_query`."""
+    return f"{match[1]}_{match[2]}"
+
+
+def _value_flag(match: re.Match[str]) -> str:
+    """A parameter value's flag, e.g. `mode_is_include` for
+    `accounts.mode._parameter_value == 'include'`."""
+    return f"{match[2]}_is_{match[3]}"
+
+
+def _docs(definition: dict[str, Any], **origin: str) -> dict[str, Any]:
+    """A LookML object's `label` and `description`, `meta.hidden` when Looker hides it, and its
+    `origin` in `meta.lookml`, e.g. a dataset's view, `{view: accounts}`."""
+    meta: dict[str, Any] = {"lookml": origin} if origin else {}
+    if definition.get("hidden") == "yes":
+        meta["hidden"] = True
+    docs: dict[str, Any] = {"meta": meta} if meta else {}
+    for key in ("label", "description"):
+        if isinstance(definition.get(key), str) and definition[key].strip():
+            docs[key] = definition[key].strip()
+    return docs
+
+
+def _named(collection: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """A fragment's named collection, e.g. `[{name: orders, ...}]` for `{orders: {...}}`."""
+    return [{"name": name, **member} for name, member in collection.items()]
+
+
+def _without(node: dict[str, Any], *keys: str) -> dict[str, Any]:
+    return {k: v for k, v in node.items() if k not in keys}
+
+
+def _equalities(sql_on: str, parent: str, view: str) -> list[tuple[str, str]] | None:
+    """
+    A join's `sql_on` as pairs of the parent's field and the view's, when it only equates them,
+    e.g. `${customers.id} = ${loyalty_accounts.customer_id}` is `[(id, account_id)]`.
+    """
+    pairs: list[tuple[str, str]] = []
+    for term in re.split(r"\s+and\s+", sql_on, flags=re.IGNORECASE):
+        match = _EQUALITY.fullmatch(term)
+        if match is None:
+            return None
+        sides = {match[1]: match[2], match[3]: match[4]}
+        if sides.keys() != {parent, view}:
+            return None
+        pairs.append((sides[parent], sides[view]))
+    return pairs
+
+
+def _equated_fields(sql_on: str, parent: str, view: str) -> list[str]:
+    """
+    The view's fields a join's `sql_on` equates with its parent's, in order, among any other
+    terms, e.g. `id` in `${outreach.id} = ${participants.id} and ${participants.type} = "x"`.
+    Empty for a `sql_on` with an `or`, which can match a row where one of them is NULL.
+    """
+    if re.search(r"\bor\b", sql_on, flags=re.IGNORECASE):
+        return []
+    fields: list[str] = []
+    for term in re.split(r"\s+and\s+", sql_on, flags=re.IGNORECASE):
+        match = _EQUALITY.fullmatch(term)
+        if match is None:
+            continue
+        sides = {match[1]: match[2], match[3]: match[4]}
+        if sides.keys() == {parent, view}:
+            fields.append(sides[view])
+    return fields
+
+
+def _target(view: str, match: re.Match[str]) -> tuple[str, str]:
+    """A reference's view and field: `${accounts.region}`'s, or `${region}`'s on `view`."""
+    first, second = cast(tuple[str, str | None], match.group(1, 2))
+    return (first, second) if second else (view, first)
+
+
+def _reads_own_view(view: dict[str, Any], sql: str) -> bool:
+    """Whether `sql` reads only `view`'s columns, through the dimensions it references too, e.g.
+    not `${amount_usd}` when that dimension reads `${accounts.fx_rate}`. A timeframe, e.g.
+    `${created_date}`, reads its dimension group's."""
+    dimensions = {definition["name"]: definition for definition in view.get("dimensions", [])}
+    groups = {definition["name"]: definition for definition in view.get("dimension_groups", [])}
+    seen: set[str] = set()
+
+    def reads_own_view(sql: str) -> bool:
+        for match in _REF.finditer(sql):
+            target, field = _target(view["name"], match)
+            if target != view["name"]:
+                return False
+            if field == "TABLE" or field in seen:
+                continue
+            seen.add(field)
+            group, _, timeframe = field.rpartition("_")
+            definition = dimensions.get(field) or (
+                groups.get(group) if timeframe in _TIMEFRAMES else None
+            )
+            if definition is None or not all(reads_own_view(text) for text in _sqls(definition)):
+                return False
+        return True
+
+    return reads_own_view(sql)
+
+
+def _sqls(definition: dict[str, Any]) -> list[str]:
+    """A dimension's SQL, including its `case`'s conditions and a duration's start and end."""
+    whens = definition.get("case", {}).get("whens", [])
+    return [
+        *(definition[key] for key in ("sql", "sql_start", "sql_end") if key in definition),
+        *(when["sql"] for when in whens if "sql" in when),
+    ]
+
+
+def _preambles(explores: list[dict[str, Any]], dialect: str) -> dict[str, exp.Create | str]:
+    """
+    The temporary functions the explores' `sql_preamble`s define, which Looker runs before each
+    query, by name in upper case, as warehouses read a function's name: each SQL one, which its
+    calls inline, see `_Converter.inline_call`, else the reason its calls are skipped. A view's
+    fields convert once for every explore that reads it, so each explore's calls read them all.
+    """
+
+    def temporary(sql: str) -> list[exp.Create]:
+        return [
+            statement
+            for statement in sqlglot.parse(sql, read=dialect)
+            if isinstance(statement, exp.Create)
+            and statement.kind == "FUNCTION"
+            and statement.find(exp.TemporaryProperty)
+        ]
+
+    functions: dict[str, exp.Create | str] = {}
+    for explore in explores:
+        preamble = explore.get("sql_preamble", "")
+        try:
+            names = {function.this.this.name.upper() for function in temporary(preamble)}
+            # Again, so a body reads its calls of the others as `translate` does.
+            statements = temporary(_calls_apart(preamble, names, dialect))
+        except SqlglotError:
+            logger.warning("%s's sql_preamble can't be parsed, so it's left out", explore["name"])
+            continue
+        for statement in statements:
+            name = statement.this.this.name.removeprefix(_PREAMBLE_CALL)
+            language = statement.find(exp.LanguageProperty)
+            function: exp.Create | str = (
+                f"{name}, a {language.name} function in its explore's sql_preamble"
+                if language and language.name.upper() != "SQL"
+                else statement
+            )
+            if functions.setdefault(name.upper(), function) != function:
+                functions[name.upper()] = (
+                    f"{name.lower()}, which explores' sql_preambles define differently"
+                )
+    return functions
+
+
+def _calls_apart(sql: str, functions: Iterable[str], dialect: str) -> str:
+    """`sql` with its calls of `functions`, by name in upper case, renamed, see `_PREAMBLE_CALL`."""
+    names = set(functions)
+    if not names:
+        return sql
+    tokens = Dialect.get_or_raise(dialect).tokenize(sql)
+    for previous, token, following in reversed(
+        list(zip([None, *tokens[:-1]], tokens, [*tokens[1:], None], strict=True))
+    ):
+        if (
+            token.token_type == TokenType.VAR
+            and token.text.upper() in names
+            and following is not None
+            and following.token_type == TokenType.L_PAREN
+            # Not a function of a dataset, e.g. `udfs.median(...)`.
+            and (previous is None or previous.token_type != TokenType.DOT)
+        ):
+            sql = sql[: token.start] + _PREAMBLE_CALL + token.text + sql[token.end + 1 :]
+    return sql
+
+
+def _normalized(name: str, dialect: str) -> str:
+    """
+    A LookML name as the bundle reads the fragment's names, by its dialect's normalization, e.g.
+    `qualify_for_x_day_policy` for BigQuery's `qualify_for_X_day_policy`, so a field and the
+    column it reads are one name as they are to the bundle. Looker's own names are case-sensitive,
+    so the converted LookML keeps them. A dialect that ignores case reads a name in lower case as
+    it reads it in any other, e.g. Snowflake's `ORDER_ID` as `order_id`, so the name is in lower
+    case, as Looker writes its own.
+    """
+    strategy = strategy_of(dialect)
+    normalized = read_identifier(name, dialect, strategy).name
+    return normalized if strategy is NormalizationStrategy.CASE_SENSITIVE else normalized.lower()
+
+
+def _column_name(text: str, dialect: str) -> str | None:
+    """
+    The name of a column of the view's table, as `_normalized` writes it, e.g. `id` for
+    Snowflake's `"ID"`, or None for a quoted one whose case the dialect keeps, e.g. Snowflake's
+    `"Id"`, which no name in lower case reads.
+    """
+    if text[0] not in '"`':
+        return _normalized(text, dialect)
+    strategy = strategy_of(dialect)
+    name = read_identifier(text, dialect, strategy).name
+    if strategy is NormalizationStrategy.CASE_SENSITIVE:
+        return name
+    return name.lower() if read_identifier(name.lower(), dialect, strategy).name == name else None
+
+
+def _strings(value: Any) -> Iterator[str]:
+    """Every string in a parsed LookML value, e.g. each field's SQL."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _strings(item)
+
+
+def _path(parts: list[str]) -> exp.Expr:
+    """A column through relationships, e.g. `revenue.accounts.region`, of any length."""
+    return exp.column(*reversed(parts[:4]), fields=parts[4:] or None)
+
+
+def _is_column(result: _Result, name: str) -> bool:
+    """Whether a field's calculation is just its dataset's column `name`."""
+    match result:
+        case exp.Column(table="") if result.name == name:
+            return True
+    return False
+
+
+def _condition(sql: exp.Expr, value: str, datatype: str) -> exp.Expr:
+    """A filter expression on a field of `datatype` as SQL, as Looker writes it:
+    `<>0` on a number is `x <> 0`, which drops NULLs, while `-Free_%` on a string keeps them.
+    What else Looker's syntax can say is skipped, e.g. a date's `3 months ago`."""
+    is_null = sql.is_(exp.null())
+    match value.lower():
+        case "null":
+            return is_null
+        case "not null" if datatype == "string":
+            raise _Skip("filter on a string")
+        case "-null" | "not null":
+            return exp.not_(is_null)
+    if datatype == "yesno" and value.lower() in ("yes", "no"):
+        return sql if value.lower() == "yes" else exp.not_(exp.func("COALESCE", sql, exp.false()))
+    if datatype == "number" and (match := _NUMBER_FILTER.fullmatch(value)):
+        return _COMPARISONS[match[1] or "="](sql, exp.Literal.number(match[2]))
+    if datatype == "string" and not _STRING_SYNTAX.search(value):
+        negated = value.startswith("-")
+        pattern = exp.Literal.string(value[1:] if negated else value)
+        # Case insensitive, as the model sets `case_sensitive: no`.
+        like = exp.func("LOWER", sql).like(exp.func("LOWER", pattern))
+        return exp.or_(exp.not_(like), is_null) if negated else like
+    raise _Skip(f"filter on a {datatype}")
+
+
+def _drill_html(filters: list[tuple[str, str]]) -> str:
+    """A converted measure's value, linked to its drill with its `filters` added, since Looker
+    adds an aggregate measure's filters to its drill, and the converted are numbers. The link
+    keeps one `f[...]` per field, so a field the query filters too takes the measure's filter as
+    an expression, as Looker's drill does, e.g. `matches_filter(${revenue.tier}, `-Free_%`)`.
+    Looker's Liquid can't `capture` the expression's parts to join them, so it starts with
+    `yes`."""
+    fields = "".join(
+        f"{{% unless {name}._is_filtered %}}&f[{name}]={quote(value, safe='')}{{% endunless %}}"
+        for name, value in filters
+    )
+    expressions = "".join(
+        f"{{% if {name}._is_filtered %}}"
+        f"{quote(f' AND matches_filter(${{{name}}}, `{value}`)', safe='')}"
+        "{% endif %}"
+        for name, value in filters
+    )
+    any_filtered = " or ".join(f"{name}._is_filtered" for name, _ in filters)
+    return (
+        f'<a href="{{{{ link }}}}{fields}'
+        f"{{% if {any_filtered} %}}&filter_expression=yes{expressions}{{% endif %}}"
+        '">{{ rendered_value }}</a>'
+    )
+
+
+def _parameter(definition: dict[str, Any], dialect: str) -> dict[str, Any]:
+    # Looker reads a parameter without a type as a string.
+    kind = definition.get("type", "string")
+    datatype = exp.DataType.build(_PARAMETER_TYPES[kind], dialect=_BIGQUERY).sql(dialect)
+    parameter: dict[str, Any] = {"datatype": datatype}
+    if "default_value" in definition:
+        value = definition["default_value"]
+        literal = exp.Literal.number(value) if kind == "number" else exp.Literal.string(value)
+        parameter["default"] = literal.sql(dialect)
+    return parameter
+
+
+def _included(model: Path, patterns: list[str], include: tuple[Path, ...]) -> Iterator[Path]:
+    """The view files `patterns` match, as Looker reads them: `*.view` is `*.view.lkml`, and
+    `/x/*` and `//project/x/*` start at the model's and another project's directory."""
+    for declared in patterns:
+        directories: tuple[Path, ...] = (model.parent,)
+        pattern = declared
+        if pattern.startswith("//"):
+            directories, pattern = include, pattern[2:].partition("/")[2]
+        if not pattern.endswith(("*", ".lkml")):
+            pattern += ".lkml"
+        for directory in directories:
+            yield from (
+                p for p in directory.glob(pattern.lstrip("/")) if p.name.endswith(".view.lkml")
+            )
+
+
+def convert(
+    model: Path,
+    explores: list[str],
+    *,
+    user_attributes: dict[str, str],
+    connection: str,
+    include: tuple[Path, ...] = (),
+    model_name: str | None = None,
+    group_label: str | None = None,
+    dashboards: tuple[Path, ...] = (),
+    catalog: str = "metrics",
+    timezone: str | None = None,
+    looker_converts: bool = False,
+    dialect: str = DEFAULT_DIALECT,
+) -> Conversion:
+    """Converts `explores` of `model`, or all of them, reading the views it includes: from the
+    model's directory, and another project's, e.g. `//shared/*.view.lkml`, from `include`'s.
+    `group_label` replaces the explores', e.g. to list them apart from the model's. `dialect` is
+    the one the LookML's SQL is in, Looker's connection's, e.g. `snowflake`, and the fragment's.
+
+    Each measure becomes a `number` over its metric, e.g. `AGG(revenue.total)`, so Looker's SQL
+    reads as the semantic layer's. `dashboards` read the converted explores, and a measure one of
+    their custom measures is built on keeps its Looker type, e.g. `sum`, so Looker can filter it.
+    Such a custom measure becomes a measure of its own on the view, its metric filtered, e.g.
+    `AGG(revenue.total) FILTER (WHERE ...)`, which the tile reads instead, unless its filters
+    can't be written exactly: then it stays on the tile, and `skipped` lists it.
+
+    A join with `from`, e.g. `join: referral_account { from: accounts }`, reads its view's
+    dataset, unless the view's fields convert differently for it, e.g. as one reads a join under
+    it by another relationship: then the model converts again, the join with a dataset of its
+    own, as Looker reads it."""
+    apart: set[str] = set()
+    while True:
+        try:
+            return _convert(
+                model,
+                explores,
+                user_attributes=user_attributes,
+                connection=connection,
+                include=include,
+                model_name=model_name,
+                group_label=group_label,
+                dashboards=dashboards,
+                catalog=catalog,
+                timezone=timezone,
+                looker_converts=looker_converts,
+                dialect=dialect,
+                apart=apart,
+            )
+        except _CopiesDiffer as differ:
+            apart |= differ.copies
+
+
+def _convert(
+    model: Path,
+    explores: list[str],
+    *,
+    user_attributes: dict[str, str],
+    connection: str,
+    include: tuple[Path, ...],
+    model_name: str | None,
+    group_label: str | None,
+    dashboards: tuple[Path, ...],
+    catalog: str,
+    timezone: str | None,
+    looker_converts: bool,
+    dialect: str,
+    apart: set[str],
+) -> Conversion:
+    """`convert`, the joins with `from` in `apart` with datasets of their own."""
+    parsed = lkml.load(model.read_text())
+    views = {
+        view["name"]: view
+        for path in _included(model, parsed.get("includes", []), include)
+        for view in lkml.load(path.read_text()).get("views", [])
+    }
+    for view in views.values():
+        for dimension in view.get("dimensions", []):
+            # Looker reads a dimension without SQL as its view's column of its name.
+            if "sql" not in dimension and "case" not in dimension:
+                dimension["sql"] = f"${{TABLE}}.{dimension['name']}"
+        # A measure Looker can aggregate, e.g. `type: sum`, aggregates its value's hidden
+        # dimension in the converted LookML when it's native, see `lookml_measure`. Each gets it,
+        # native or not, so the fragment is the same whichever dashboards convert with it. Only
+        # one reading its own view, which every explore converts alike.
+        taken = {
+            definition["name"]
+            for kind in ("dimensions", "dimension_groups", "measures", "filters", "parameters")
+            for definition in view.get(kind, [])
+        }
+        primary_key = next(
+            (d["name"] for d in view.get("dimensions", []) if d.get("primary_key") == "yes"), None
+        )
+        # What a value's calculation can collide with once normalized or renamed.
+        named = {
+            *(_normalized(name, dialect) for name in _TABLE_COLUMN.findall(json.dumps(view))),
+            *(_normalized(name, dialect) for name in taken),
+        }
+        for measure in view.get("measures", []):
+            value = _value_name(measure["name"])
+            measure_type = measure.get("type")
+            # A distinct measure keyed on the primary key aggregates its value too, see
+            # `_Converter.lookml_measure`; not one named like a column or field, as its
+            # calculation would be renamed or normalized onto another field's, see
+            # `_Converter.calculation`.
+            if (
+                measure_type in _DISTINCT_AGGREGATES
+                and _normalized(value, dialect) not in named
+                and primary_key
+                and measure.get("sql_distinct_key", f"${{{primary_key}}}").strip()
+                == f"${{{primary_key}}}"
+            ):
+                measure_type = measure_type.removesuffix("_distinct")
+            if (
+                measure_type in _VALUE_TYPES
+                and "sql" in measure
+                and value not in taken
+                and _reads_own_view(view, measure["sql"])
+            ):
+                view.setdefault("dimensions", []).append(
+                    {
+                        "name": value,
+                        "hidden": "yes",
+                        "sql": measure["sql"],
+                        "value_of": measure["name"],
+                    }
+                )
+    by_name = {definition["name"]: definition for definition in parsed["explores"]}
+    selected = [
+        _extended(by_name, definition)
+        for definition in parsed["explores"]
+        if (not explores or definition["name"] in explores)
+        and definition.get("extension") != "required"
+    ]
+    # Looker reads a join with `from`, e.g. `join: referral_account { from: accounts }`, as a copy
+    # of that view under the join's name, so the copy is a view of its own, reading the view's
+    # dataset unless it's `apart`.
+    copied: dict[str, str] = {}
+    for definition in selected:
+        for join in definition.get("joins", []):
+            if join.get("from", join["name"]) != join["name"] and join["name"] not in views:
+                views[join["name"]] = {**copy.deepcopy(views[join["from"]]), "name": join["name"]}
+                if join["name"] not in apart:
+                    copied[join["name"]] = join["from"]
+    source_model = model.name.removesuffix(".model.lkml")
+    documents = {dashboard: yaml.safe_load(dashboard.read_text()) or [] for dashboard in dashboards}
+    # By explore, the custom measures the dashboards' queries on the model build.
+    customs: dict[str, list[_Custom]] = {}
+    for custom in _custom_measures(documents):
+        if custom.query.get("model") == source_model:
+            customs.setdefault(custom.query.get("explore", ""), []).append(custom)
+    native = frozenset(c.field["based_on"] for by_explore in customs.values() for c in by_explore)
+    # The custom measures that become measures of their own, with the explore and view they're on.
+    generated: list[tuple[_Custom, str, str, dict[str, Any]]] = []
+    case_sensitive = parsed.get("case_sensitive") != "no"
+
+    def skip(custom: _Custom, reason: str) -> None:
+        skipped.setdefault(reason, []).append(f"{custom.dashboard.name}: {custom.field['measure']}")
+
+    functions = _preambles(selected, dialect)
+    # What each explore's joins are, to name what explores join differently.
+    drafts = {
+        definition["name"]: _Converter(
+            views,
+            definition,
+            user_attributes,
+            dialect=dialect,
+            timezone=timezone,
+            looker_converts=looker_converts,
+            copied=copied,
+            functions=functions,
+        )
+        for definition in selected
+    }
+    # A view reading its explore's base joins it back, as an explore on the view does, so both
+    # name and key the relationship alike.
+    backs = {explore: draft.back_explores() for explore, draft in drafts.items()}
+    drafts |= {
+        _back_name(explore, view): _Converter(
+            views,
+            back,
+            user_attributes,
+            dialect=dialect,
+            timezone=timezone,
+            looker_converts=looker_converts,
+            copied=copied,
+            functions=functions,
+        )
+        for explore, by_view in backs.items()
+        for view, back in by_view.items()
+    }
+    joins = {explore: draft.joins_by_view() for explore, draft in drafts.items()}
+    crossing = _crossing([drafts[definition["name"]] for definition in selected])
+    # A view's fields convert once for every explore, so they read a base back only when every
+    # explore reading the base from the view joins it to the view as the relationship back does.
+    ways: dict[tuple[str, str], set[str | None]] = {}
+    for explore, draft in drafts.items():
+        for view, prefix in draft.paths.items():
+            for target, target_path in draft.paths.items():
+                if target != view and target_path[: len(prefix)] == prefix:
+                    direct = target_path == [*prefix, target]
+                    way = json.dumps(joins[explore][target]) if direct else None
+                    ways.setdefault((view, target), set()).add(way)
+    for explore, by_view in backs.items():
+        for view in [view for view in by_view if len(ways[(view, drafts[explore].base)]) > 1]:
+            del by_view[view], drafts[_back_name(explore, view)], joins[_back_name(explore, view)]
+    # A relationship is a field of its dataset, so it's renamed apart from a column of its name.
+    columns = {
+        draft.dataset_name(view): draft.columns[view]
+        for draft in drafts.values()
+        for view in draft.paths
+    }
+
+    # Relationships to the same view from different datasets don't collide. Twice, as a key that
+    # reads a sibling, see `_Converter.sibling`, reads the relationship to it by its name.
+    for _ in range(2):
+        relationship_names: dict[tuple[str, str], dict[str, str]] = {}
+        for explore, draft in drafts.items():
+            for view, (join, key) in joins[explore].items():
+                parent = draft.dataset_name(draft.parents[view])
+                by_definition = relationship_names.setdefault((parent, view), {})
+                signature = json.dumps((draft.dataset_name(view), join, key))
+                name = f"rel_{view}" if view in columns[parent] else view
+                draft.relationships[view] = by_definition.setdefault(
+                    signature, f"{explore}__{name}" if by_definition else name
+                )
+        joins = {explore: draft.joins_by_view() for explore, draft in drafts.items()}
+    renamed: dict[str, set[str]] = {}
+    for draft in drafts.values():
+        renamed.setdefault(draft.base, set()).update(draft.joined_names(draft.base))
+    datasets: dict[str, Any] = {}
+    # The datasets whose measures convert, which count their rows.
+    measured: set[str] = set()
+    skipped: dict[str, list[str]] = {}
+    lookml_explores = []
+    explore_views: dict[str, dict[str, Any]] = {}
+    view_paths: dict[str, dict[str, tuple[str, ...]]] = {}
+    for definition in selected:
+        explore = definition["name"]
+        base = drafts[explore].base
+        back = {
+            view: drafts[_back_name(explore, view)].relationships[base] for view in backs[explore]
+        }
+        converter = _Converter(
+            views,
+            definition,
+            user_attributes,
+            dialect=dialect,
+            relationships=drafts[explore].relationships,
+            renamed=renamed,
+            timezone=timezone,
+            looker_converts=looker_converts,
+            back=back,
+            copied=copied,
+            functions=functions,
+            native=native,
+            crossing=crossing,
+        )
+        # Converting every field first, so field lists can drop the skipped ones.
+        # Explores share views, so a view's skips would otherwise repeat.
+        for reason, names in {**converter.skipped(), **converter.skipped_joins()}.items():
+            skipped[reason] = list(dict.fromkeys([*skipped.get(reason, []), *names]))
+
+        explore_datasets = {view: converter.dataset(view) for view in converter.paths}
+        measured.update(
+            converter.dataset_name(view)
+            for view in converter.paths
+            for kind, definition in converter.fields(view)
+            if kind == "measures"
+            and not isinstance(converter.result(view, definition["name"], kind), _Skip)
+        )
+
+        edges = [
+            (converter.parents[view], view, converter.relationship_name(view), join, key)
+            for view, (join, key) in joins[explore].items()
+        ]
+        for view, name in back.items():
+            join, key = joins[_back_name(explore, view)][base]
+            edges.append((view, base, name, join, key))
+        for parent, view, name, join, key in edges:
+            target = converter.dataset_name(view)
+            explore_datasets[parent].setdefault("relationships", []).append(
+                {"name": name, "target": target, "key": key, "join": join}
+            )
+
+        for view, dataset in explore_datasets.items():
+            name = converter.dataset_name(view)
+            try:
+                _merge_member(datasets, name, dataset)
+            except ValueError:
+                # The copy differs, or one of the view's copies merged before it.
+                if differing := {view} & copied.keys() or {
+                    c for c, of in copied.items() if of == name
+                }:
+                    raise _CopiesDiffer(differing) from None
+                raise
+
+        lookml_explore = converter.lookml_explore(catalog)
+        if group_label is not None:
+            lookml_explore["group_label"] = group_label
+        lookml_explores.append(lookml_explore)
+        for view in converter.paths:
+            explore_views.setdefault(view, {})[explore] = converter.lookml_view(view)
+            view_paths.setdefault(view, {})[explore] = tuple(converter.lookml_path(view))
+        for custom in customs.get(explore, []):
+            view, _, name = custom.field["based_on"].rpartition(".")
+            # A custom measure on a dimension, or a disabled one, stays as it is.
+            if converter.definition(view, name)[0] != "measures" or custom.field.get("is_disabled"):
+                continue
+            try:
+                if custom.shared:
+                    raise _Skip("custom measure named like another of its tile")
+                # Its SQL reads its fields where Looker doesn't check their access grants.
+                if "access_grants" in parsed:
+                    raise _Skip("custom measure in a model with access grants")
+                measure = converter.custom_measure(custom, case_sensitive)
+            except _Skip as reason:
+                skip(custom, str(reason))
+                continue
+            generated.append((custom, explore, view, measure))
+    for view in skipped.get(_PARAMETER_JOIN, []):
+        logger.warning("Skipped the join to %s: its sql_on reads a Liquid parameter", view)
+    # Bind the to-one joins first so fan-out detection sees all of each target's lookup keys.
+    unique_keys = {
+        name: {frozenset(dataset["primary_key"])} if dataset["primary_key"] else set()
+        for name, dataset in datasets.items()
+    }
+    relationships = [
+        relationship
+        for dataset in datasets.values()
+        for relationship in dataset.get("relationships", [])
+    ]
+    # Each target's condition keys by how they were first written, with their renamed placeholders.
+    condition_keys: dict[str, dict[str, tuple[list[Any], dict[str, str]]]] = {}
+    for relationship in sorted(relationships, key=lambda rel: rel["join"]["many"]):
+        target = relationship["target"]
+        _bind_join(
+            datasets[target],
+            relationship,
+            unique_keys[target],
+            condition_keys.setdefault(target, {}),
+            dialect,
+        )
+    _split_keyless_lookups(datasets, measured, dialect)
+    # Explores share a view, read through its relationships from their base dataset. An explore
+    # reaching it through others, e.g. `contacts.accounts` rather than `accounts`, joins a copy
+    # read through those, named by them, as the view's fields can't read the path by explore:
+    # Looker doesn't render Liquid in a primary key it dedupes on.
+    lookml_views: dict[str, Any] = {}
+    copies: dict[tuple[str, str], str] = {}
+    for view, by_explore in explore_views.items():
+        counts = Counter(view_paths[view].values())
+        default = (view,) if (view,) in counts else max(counts, key=counts.__getitem__)
+        for explore, lookml_view in by_explore.items():
+            path = view_paths[view][explore]
+            name = view if path == default else _copy_name(view, path)
+            if name != view:
+                copies[(explore, view)] = name
+            _merge_member(lookml_views, name, {**lookml_view, "name": name})
+    for lookml_explore in lookml_explores:
+        for join in lookml_explore["joins"]:
+            if copy_name := copies.get((lookml_explore["name"], join["name"])):
+                join["from"] = copy_name
+    # A custom measure becomes its view's measure, which its query reads, unless the view has a
+    # field of its name, e.g. a dimension group's `month_month`, or another measure of it.
+    reserved: dict[str, set[str]] = {}
+    promoted: dict[tuple[str, str], tuple[dict[str, Any], str, set[str]]] = {}
+    renames: dict[int, dict[str, str]] = {}
+    for custom, explore, view, measure in generated:
+        target, name = copies.get((explore, view), view), measure["name"]
+        names = reserved.setdefault(target, _field_names(lookml_views[target]))
+        same, _, origins = promoted.setdefault((target, name), (measure, view, set()))
+        if name in names or same != measure:
+            skip(custom, "custom measure named like another field")
+            continue
+        if not origins:
+            lookml_views[target].setdefault("measures", []).append(measure)
+        origins.add(explore)
+        renames.setdefault(id(custom.query), {})[name] = f"{view}.{name}"
+        custom.query["dynamic_fields"].remove(custom.field)
+        if not custom.query["dynamic_fields"]:
+            del custom.query["dynamic_fields"]
+    # Its SQL reads the view's relationships from its own explore's base, so another explore
+    # sharing the view hides it, as Looker shows a custom measure only on its own tile.
+    hidden: dict[str, list[str]] = {}
+    for (target, name), (_, view, origins) in promoted.items():
+        for explore in explore_views[view].keys() - origins if origins else ():
+            if copies.get((explore, view), view) == target:
+                hidden.setdefault(explore, []).append(f"-{view}.{name}")
+    for lookml_explore in lookml_explores:
+        if fields := hidden.get(lookml_explore["name"]):
+            lookml_explore["fields"] = [*lookml_explore.get("fields", ["ALL_FIELDS*"]), *fields]
+    lookml_files = {
+        f"{view}.view.lkml": lkml.dump({"views": [lookml_view]}) or ""
+        for view, lookml_view in lookml_views.items()
+    }
+    model_name = model_name or model.name.removesuffix(".model.lkml")
+    fragment = {
+        "schema_version": "v1",
+        "bundle": model_name,
+        "dialect": dialect,
+        "generation_meta": {"generator_name": __name__},
+        "datasets": _named(datasets),
+        # The analytics dbt YAML writer iterates these collections even when empty.
+        "entities": [],
+        "constellations": [],
+    }
+    lookml_model = {
+        "connection": connection,
+        **{
+            k: v
+            for k, v in parsed.items()
+            if k in ("access_grants", "case_sensitive", "fiscal_month_offset", "week_start_day")
+        },
+        # Only what the conversion writes, so the model can share a project with others.
+        "includes": [*lookml_files, *(dashboard.name for dashboard in dashboards)],
+        "explores": lookml_explores,
+    }
+    lookml_files[f"{model_name}.model.lkml"] = lkml.dump(lookml_model) or ""
+    # A dashboard's queries on the converted explores read the converted model, and its tiles
+    # read the measures their custom measures became. One that changes nothing keeps its text.
+    converted = {explore["name"] for explore in lookml_explores}
+    for dashboard, document in documents.items():
+        changed = False
+        for definition in document:
+            tiles = definition.get("elements", [])
+            for tile in tiles:
+                merged = tile.get("merged_queries", [])
+                # A merged tile's own settings name the fields of all its queries.
+                own = {k: v for q in [tile, *merged] for k, v in renames.get(id(q), {}).items()}
+                _rename(tile, own, own)
+                for query in merged:
+                    _rename(query, renames.get(id(query), {}), renames.get(id(merged[0]), {}))
+                changed |= bool(own)
+            queries = [q for t in tiles for q in [t, *t.get("merged_queries", [])]]
+            for query in [*queries, *definition.get("filters", [])]:
+                if query.get("model") == source_model and query.get("explore") in converted:
+                    changed |= query["model"] != model_name
+                    query["model"] = model_name
+        text = yaml.dump(document, Dumper=_DashboardDumper) if changed else ""
+        lookml_files[dashboard.name] = text or dashboard.read_text()
+    return Conversion(fragment=fragment, lookml=lookml_files, skipped=skipped)
+
+
+# A dataset's lists that metricflow-sql loads as empty when they're left out.
+_EMPTY_BY_DEFAULT = ("parameters", "primary_key", "unique_keys", "calculations", "relationships")
+_DBT_YAML_HEADER_PREFIX = "# Converted from the LookML with metricflow-sql "
+# Jinja, which dbt renders in a schema file's strings, e.g. `{{ x }}`, `{% if %}` or `{# #}`.
+_JINJA = re.compile(r"\{[{%#]")
+
+
+class _DbtDumper(yaml.SafeDumper):
+    """Writes a string with line breaks, e.g. a derived table's SQL, as a block."""
+
+
+def _represent_str(dumper: yaml.SafeDumper, value: str) -> yaml.Node:
+    return dumper.represent_scalar(
+        "tag:yaml.org,2002:str", value, style="|" if "\n" in value else None
+    )
+
+
+_DbtDumper.add_representer(str, _represent_str)
+
+
+def _relations(manifest: dict[str, Any], dialect: str) -> dict[tuple[str, ...], str]:
+    """
+    The Jinja reading each relation a dbt manifest's models, seeds, snapshots and sources build,
+    by `_table_key` in `dialect`, e.g. `{{ ref('orders') }}` for `shop.main.orders`. A node of another package
+    than the project's names its package, as the project's own node of the same name would
+    otherwise be read. A version of a model a bare `ref` doesn't resolve to, one other than its
+    latest, is pinned, e.g. `{{ ref('orders', v=1) }}`.
+    """
+    project = manifest.get("metadata", {}).get("project_name")
+    relations: dict[tuple[str, ...], str] = {}
+    for node in manifest.get("nodes", {}).values():
+        if node.get("resource_type") in ("model", "seed", "snapshot") and node.get("relation_name"):
+            arguments = [repr(node["name"])]
+            if node.get("package_name", project) != project:
+                arguments.insert(0, repr(node["package_name"]))
+            if node.get("version") is not None and node["version"] != node.get("latest_version"):
+                arguments.append(f"v={node['version']!r}")
+            if key := _table_key(node["relation_name"], dialect):
+                relations[key] = f"{{{{ ref({', '.join(arguments)}) }}}}"
+    for source in manifest.get("sources", {}).values():
+        if source.get("relation_name") and (key := _table_key(source["relation_name"], dialect)):
+            relations[key] = f"{{{{ source({source['source_name']!r}, {source['name']!r}) }}}}"
+    return relations
+
+
+def _table_key(relation: str, dialect: str) -> tuple[str, ...] | None:
+    """
+    The parts of the table `relation` names, as `dialect`'s warehouse normalizes them, e.g. BigQuery's
+    case-sensitive `Orders`; None when it isn't only a table's name, e.g. a table function's call.
+    """
+    try:
+        table = sqlglot.parse_one(relation, into=exp.Table, dialect=dialect)
+    except SqlglotError:
+        return None
+    if not all(isinstance(part, exp.Identifier) for part in table.parts):
+        return None
+    table = canonical(table, dialect, strategy_of(dialect))
+    return tuple(part.name for part in table.parts)
+
+
+def _raw(value: Any) -> Any:
+    """`value` with each string dbt would render as Jinja kept from it, in `{% raw %}`."""
+    if isinstance(value, str) and _JINJA.search(value):
+        return f"{{% raw %}}{value}{{% endraw %}}"
+    if isinstance(value, list):
+        return [_raw(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _raw(item) for key, item in value.items()}
+    return value
+
+
+def _dbt_dataset(
+    dataset: dict[str, Any], relations: dict[tuple[str, ...], str], dialect: str
+) -> dict[str, Any]:
+    """`dataset` as a dbt schema file declares it."""
+    dataset = {
+        key: value
+        for key, value in dataset.items()
+        if not (key in _EMPTY_BY_DEFAULT and value == [])
+    }
+    source = dataset.get("source", {})
+    # dbt doesn't render a `sql` source's SQL: its `{{ }}` are the dataset's parameters.
+    sql = source.get("sql")
+    dataset = _raw(dataset)
+    if sql is not None:
+        dataset["source"]["sql"] = sql
+    if (key := _table_key(source.get("location", ""), dialect)) and (
+        relation := relations.get(key)
+    ):
+        dataset["source"]["location"] = relation
+    return dataset
+
+
+def dbt_yaml(fragment: dict[str, Any], manifest: dict[str, Any] | None = None) -> dict[str, str]:
+    """
+    `fragment`'s datasets as dbt schema files, keyed by file name: one for each LookML view, e.g.
+    `orders.yml`, under the `knowledge` key dbt-metricflow-sql reads. A dataset whose table one of
+    `manifest`'s models, seeds, snapshots or sources builds reads it as `{{ ref(...) }}` or
+    `{{ source(...) }}`. A string dbt would render as Jinja is kept from it in `{% raw %}`.
+    """
+    # dbt reads the YAML in its warehouse's dialect, the fragment's.
+    dialect = fragment["dialect"]
+    relations = _relations(manifest, dialect) if manifest else {}
+    files: dict[str, list[dict[str, Any]]] = {}
+    for dataset in fragment["datasets"]:
+        view = dataset.get("meta", {}).get("lookml", {}).get("view", dataset["name"])
+        files.setdefault(f"{view}.yml", []).append(_dbt_dataset(dataset, relations, dialect))
+    header = f"{_DBT_YAML_HEADER_PREFIX}{__version__}.\n"
+    return {
+        name: header
+        + yaml.dump(
+            {"version": 2, "knowledge": {"datasets": datasets}},
+            Dumper=_DbtDumper,
+            sort_keys=False,
+            width=100,
+            allow_unicode=True,
+        )
+        for name, datasets in files.items()
+    }
+
+
+def _file_id(path: Path) -> tuple[int, int]:
+    status = path.stat()
+    return status.st_dev, status.st_ino
+
+
+def write_dbt_yaml(directory: Path, files: dict[str, str]) -> list[Path]:
+    """
+    Writes `files`, from `dbt_yaml`, to `directory`, and removes the schema files an earlier
+    conversion wrote there that this one didn't, e.g. a view's that's gone from the LookML. A file
+    without `dbt_yaml`'s header is never removed. The files removed.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    written = set()
+    for name, text in files.items():
+        (directory / name).write_text(text)
+        written.add(_file_id(directory / name))
+    removed = []
+    for path in sorted(directory.glob("*.yml")):
+        # By the file, not its name: on a case-insensitive filesystem, `orders.yml` is written to
+        # an earlier conversion's `Orders.yml`.
+        if not path.is_file() or _file_id(path) in written:
+            continue
+        with path.open(encoding="utf-8", errors="replace") as file:
+            if not file.readline().startswith(_DBT_YAML_HEADER_PREFIX):
+                continue
+        path.unlink()
+        removed.append(path)
+    return removed
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("model", type=Path)
+    parser.add_argument("explores", nargs="*", help="Explores to convert; all when none.")
+    parser.add_argument("--include", type=Path, action="append", default=[])
+    parser.add_argument("--model-name", help="The converted model's name; the model's by default.")
+    parser.add_argument("--group-label", help="The converted explores' group label.")
+    parser.add_argument("--dashboard", type=Path, action="append", default=[])
+    parser.add_argument("--connection", required=True)
+    parser.add_argument("--catalog", default="metrics", help="The catalog the server serves.")
+    parser.add_argument(
+        "--dialect",
+        default=DEFAULT_DIALECT,
+        help="The SQL dialect of the LookML, Looker's connection's, e.g. snowflake; by default "
+        f"{DEFAULT_DIALECT}.",
+    )
+    parser.add_argument("--user-attribute", action="append", default=[], metavar="NAME=VALUE")
+    parser.add_argument(
+        "--timezone",
+        help="Looker's query timezone, e.g. America/Los_Angeles; none converts nothing.",
+    )
+    parser.add_argument(
+        "--looker-converts",
+        action="store_true",
+        help="Looker's connection has the timezone, so Looker converts the time fields it reads.",
+    )
+    parser.add_argument(
+        "--out", type=Path, required=True, help="Where to write the LookML and fragment.json."
+    )
+    parser.add_argument(
+        "--dbt-yaml",
+        type=Path,
+        metavar="DIR",
+        help="Write the datasets as dbt schema files here, instead of fragment.json.",
+    )
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        help="A dbt project's target/manifest.json, so datasets read its models with ref().",
+    )
+    args = parser.parse_args()
+    if args.manifest and not args.dbt_yaml:
+        parser.error("--manifest requires --dbt-yaml")
+    manifest = json.loads(args.manifest.read_text()) if args.manifest else None
+    # dbt reads the YAML's SQL in its warehouse's dialect.
+    adapter = (manifest or {}).get("metadata", {}).get("adapter_type")
+    if adapter and adapter != args.dialect:
+        parser.error(f"the dbt project's warehouse is {adapter}: pass --dialect {adapter}")
+
+    conversion = convert(
+        args.model,
+        args.explores,
+        include=tuple(args.include),
+        model_name=args.model_name,
+        group_label=args.group_label,
+        dashboards=tuple(args.dashboard),
+        user_attributes=dict(a.split("=", 1) for a in args.user_attribute),
+        connection=args.connection,
+        catalog=args.catalog,
+        timezone=args.timezone,
+        looker_converts=args.looker_converts,
+        dialect=args.dialect,
+    )
+    args.out.mkdir(parents=True, exist_ok=True)
+    if args.dbt_yaml:
+        for path in write_dbt_yaml(args.dbt_yaml, dbt_yaml(conversion.fragment, manifest)):
+            print(f"Removed {path}, which this conversion no longer writes")
+    else:
+        (args.out / "fragment.json").write_text(json.dumps(conversion.fragment, indent=2))
+    for name, text in conversion.lookml.items():
+        (args.out / name).write_text(text)
+    for reason, fields in sorted(conversion.skipped.items(), key=lambda item: -len(item[1])):
+        print(f"{len(fields):5}  {reason}")
+        for name in fields:
+            print(f"         {name}")
+
+
+if __name__ == "__main__":
+    main()

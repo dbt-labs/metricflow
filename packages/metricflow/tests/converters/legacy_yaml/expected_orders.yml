@@ -1,0 +1,113 @@
+# MetricFlow v1 semantics of the shop's orders and customers, in dbt's shorthand forms.
+version: 2
+
+# Converted by `metricflow-serve convert-legacy-yaml` from this file's MetricFlow v1 YAML.
+knowledge:
+  datasets:
+    - name: legacy.orders
+      meta:
+        owner: sales
+      source:
+        location: "{{ ref('orders') }}"
+        columns:
+          - name: order_id
+          - name: customer_id
+          - name: ordered_at
+          - name: channel
+          - name: amount
+      primary_key:
+        - order_id
+      calculations:
+        - name: msr_order_count
+          expr: SUM(1)
+        - name: msr_revenue
+          expr: SUM(amount)
+        - name: eu_revenue
+          expr: SUM(amount) FILTER(WHERE (customer.region = 'EU') AND (channel = 'web'))
+        - name: weekly_revenue
+          expr: |-
+            ARG_MIN(
+              SUM(AGG(msr_revenue)) OVER (
+                PARTITION BY EXCLUDING ordered_at
+                ORDER BY ordered_at
+                RANGE BETWEEN INTERVAL '6' DAY PRECEDING AND CURRENT ROW
+              ) PER (metric_time.date_day WITH FILL),
+              ordered_at
+            )
+      relationships:
+        - name: order
+          target: order
+          key:
+            - name: id
+              expr: order_id
+        - name: customer
+          target: customer
+          key:
+            - name: id
+              expr: customer_id
+        - name: metric_time
+          target: time_spine__day
+          key:
+            - name: date_day
+              expr: ordered_at
+          always_matches: true
+    - name: legacy.customers
+      source:
+        location: "{{ ref('customers') }}"
+        columns:
+          - name: customer_id
+          - name: region
+      primary_key:
+        - customer_id
+    - name: legacy.orders__offset_1_week
+      meta:
+        owner: sales
+      source:
+        location: "{{ ref('orders') }}"
+        columns:
+          - name: order_id
+          - name: customer_id
+          - name: ordered_at
+          - name: channel
+          - name: amount
+      primary_key:
+        - order_id
+      calculations:
+        - name: msr_revenue
+          expr: SUM(amount)
+      relationships:
+        - name: order
+          target: order
+          key:
+            - name: id
+              expr: order_id
+        - name: customer
+          target: customer
+          key:
+            - name: id
+              expr: customer_id
+  entities:
+    - name: legacy.order
+      key:
+        - name: id
+      sources:
+        - dataset: orders
+          'on': order_id = :id
+      attributes:
+        - name: ordered_at
+          expr: orders.ordered_at
+        - name: channel
+          expr: orders.channel
+        - name: is_large
+          expr: orders.amount > 100
+        - name: customer
+          expr: orders.customer
+    - name: legacy.customer
+      key:
+        - name: id
+      sources:
+        - dataset: customers
+          'on': customer_id = :id
+      attributes:
+        - name: region
+          expr: customers.region

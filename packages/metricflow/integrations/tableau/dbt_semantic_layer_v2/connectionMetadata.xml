@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+
+<connection-metadata>
+  <!-- The environment is the server's catalog, which Tableau keeps as the connection's database. The sign-in asks
+       for it under this label, and `optional` lets it stay empty: the server then uses the account's default
+       environment. Tableau takes this field only here, and only with the list enabled: it loads neither a `dbname`
+       field in connectionFields.xml nor a `field` under a disabled database. -->
+  <database enabled='true' label='Environment Name'>
+    <field optional='true' default-value=''/>
+  </database>
+  <schema enabled='true' label='Schema'/>
+</connection-metadata>

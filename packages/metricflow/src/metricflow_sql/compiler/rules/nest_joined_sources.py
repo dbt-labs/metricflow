@@ -1,0 +1,190 @@
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Iterator
+from typing import cast
+
+from sqlglot import exp
+from sqlglot.dialects.dialect import DialectType
+from sqlglot.optimizer.scope import Scope, find_all_in_scope, traverse_scope
+
+from metricflow_sql.compiler.catalog.cluster import Cluster
+from metricflow_sql.utils.sql import (
+    column_references,
+    internal_alias,
+    is_aggregate,
+    is_shadowed,
+    path_names,
+    reference_path,
+)
+
+
+def nest_joined_sources(
+    expression: exp.Expr, cluster: Cluster, dialect: DialectType = None
+) -> exp.Expr:
+    """
+    Moves each joined dataset or constellation the other rules can't expand into its own
+    subquery, so they expand it like a FROM:
+
+        FROM (...) AS a JOIN products AS p
+        =>
+        FROM (...) AS a JOIN (SELECT p.product_name FROM products AS p) AS p
+
+    The outer query can't use AGG on it, and can't aggregate at all when it joins a
+    constellation: only the source's own query counts its rows correctly.
+    """
+    for scope in traverse_scope(expression):
+        select = scope.expression
+        if not isinstance(select, exp.Select):
+            continue
+        nested = [
+            (table, kind)
+            for table, direct in _joined_tables(select)
+            if (kind := _nested_kind(table, direct, select, scope, cluster)) is not None
+        ]
+        if not nested:
+            continue
+        if any(kind == "constellation" for _, kind in nested):
+            _reject_aggregates(select, nested, dialect)
+        reads: dict[str, list[exp.Column | exp.Dot]] = defaultdict(list)
+        for read in column_references(select):
+            # A star has no path, e.g. `s.product.*`.
+            head = (reference_path(read) or path_names(read))[0].name
+            if not is_shadowed(read, head, select):
+                reads[head].append(read)
+        for table, kind in nested:
+            _nest(table, kind, reads[table.alias_or_name], dialect)
+    return expression
+
+
+def _reference(path: tuple[exp.Identifier, ...]) -> exp.Column | exp.Dot:
+    """`p, product, name` -> `p.product.name`, as qualify writes a path."""
+    node: exp.Column | exp.Dot = exp.column(path[1].copy(), table=path[0].copy())
+    for name in path[2:]:
+        node = exp.Dot(this=node, expression=name.copy())
+    return node
+
+
+def _joined_tables(select: exp.Select) -> Iterator[tuple[exp.Table, bool]]:
+    """
+    The tables `select` joins, each with whether it's a join of the select's own, e.g. not `c` in
+    `JOIN (c JOIN ad ON ...)`. A parenthesized FROM's tables count as joined.
+    """
+    from_ = select.args.get("from_")
+    if from_ is not None and _is_join_group(from_.this):
+        yield from _grouped_tables(from_.this)
+    for join in select.args.get("joins") or []:
+        if isinstance(join.this, exp.Table):
+            yield join.this, True
+            for inner in join.this.args.get("joins") or []:
+                yield from _grouped_tables(inner.this)
+        elif _is_join_group(join.this):
+            yield from _grouped_tables(join.this)
+
+
+def _is_join_group(source: exp.Expr) -> bool:
+    """Whether `source` is a parenthesized join, e.g. `(c JOIN ad ON ...)`, not a derived table."""
+    return isinstance(source, exp.Subquery) and not isinstance(source.this, exp.Query)
+
+
+def _grouped_tables(source: exp.Expr) -> Iterator[tuple[exp.Table, bool]]:
+    if _is_join_group(source):
+        yield from _grouped_tables(source.this)
+    elif isinstance(source, exp.Table):
+        yield source, False
+    for join in source.args.get("joins") or []:
+        yield from _grouped_tables(join.this)
+
+
+def _nested_kind(
+    table: exp.Table, direct: bool, select: exp.Select, scope: Scope, cluster: Cluster
+) -> str | None:
+    if table.name in scope.cte_sources:
+        return None
+    if cluster.get_constellation(table) is not None:
+        return "constellation"
+    if cluster.get_dataset(table) is None:
+        return None
+    from_ = select.args.get("from_")
+    root = from_.this if from_ is not None else None
+    expands_joins = (
+        direct
+        and isinstance(root, exp.Table)
+        and root.name not in scope.cte_sources
+        and cluster.get_dataset(root) is not None
+    )
+    return None if expands_joins else "dataset"
+
+
+def _reject_aggregates(
+    select: exp.Select, nested: list[tuple[exp.Table, str]], dialect: DialectType
+) -> None:
+    """A constellation's rows are its facts', which only its own query's AGG(metric) counts."""
+    for node in find_all_in_scope(select, exp.AggFunc):
+        if is_aggregate(node) and not isinstance(node, exp.Agg):
+            name = next(_sql(t, dialect) for t, kind in nested if kind == "constellation")
+            raise ValueError(
+                f"Unsupported query - an aggregate of a query joining the constellation {name}: "
+                f"aggregate it in a subquery, e.g. JOIN (SELECT <role>, AGG(<metric>) FROM "
+                f"{name} GROUP BY 1): {node.sql(dialect=dialect)}"
+            )
+
+
+def _nest(
+    table: exp.Table,
+    kind: str,
+    reads: list[exp.Column | exp.Dot],
+    dialect: DialectType,
+) -> None:
+    alias = table.args["alias"].this
+    source = f"{_sql(table, dialect)}, a joined {kind}"
+    names: dict[tuple[str, ...], exp.Identifier] = {}
+    for read in reads:
+        _check_read(read, source, dialect)
+    paths = [(read, path) for read in reads if (path := reference_path(read)) is not None]
+    taken = {path[-1].name for _, path in paths if len(path) == 2}
+    projections: list[exp.Expr] = []
+    for read, path in paths:
+        key = tuple(part.name for part in path)
+        if key not in names:
+            name = path[-1].copy()
+            # A path's last name may be a field's too, e.g. `p.product.product_key`.
+            if len(path) > 2:
+                name.set("this", internal_alias(taken, name.name))
+            names[key] = name
+            projections.append(exp.alias_(_reference(path), name, copy=False))
+        read.replace(exp.column(names[key].copy(), table=alias.copy()))
+    if not projections:
+        # e.g. `JOIN products AS p ON TRUE`
+        projections.append(exp.alias_(exp.true(), "_", quoted=True))
+
+    own = table.copy()
+    own.set("joins", None)
+    query = exp.select(*projections, copy=False).from_(own, copy=False)
+    nested = query.subquery(alias.copy(), copy=False)
+    # A parenthesized join's tables keep their joins, e.g. `(c JOIN ad ON ...)`.
+    nested.set("joins", table.args.get("joins"))
+    table.replace(nested)
+
+
+def _check_read(read: exp.Column | exp.Dot, source: str, dialect: DialectType) -> None:
+    written = read.sql(dialect=dialect)
+    if isinstance(read, exp.Column) and read.is_star:
+        raise ValueError(f"Unsupported query - * of {source}: name its fields: {written}")
+    agg = read.find_ancestor(exp.Agg, exp.Select)
+    if isinstance(agg, exp.Agg):
+        raise ValueError(
+            f"Unsupported query - AGG of {source}: put it first in FROM, or aggregate it in a "
+            f"subquery: {agg.sql(dialect=dialect)}"
+        )
+    # An array's elements are read in the FROM's own query, e.g. a to-many relationship's rows.
+    if isinstance(read.parent, exp.Unnest):
+        raise ValueError(
+            f"Unsupported query - UNNEST of {source}: put it first in FROM, or unnest it in a "
+            f"subquery: {read.parent.sql(dialect=dialect)}"
+        )
+
+
+def _sql(table: exp.Table, dialect: DialectType) -> str:
+    alias = cast(exp.Identifier, table.args["alias"].this)
+    return alias.sql(dialect=dialect)

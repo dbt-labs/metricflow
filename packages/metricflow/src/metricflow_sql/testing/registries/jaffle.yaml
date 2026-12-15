@@ -1,0 +1,79 @@
+# A jaffle shop with its data inline, served as the catalog `jaffle`, which the compiler's cases in
+# cases/compiler/jaffle.yaml query. Customers 1-4, of whom 4 hasn't ordered, and orders 1-5, of
+# which 5 was returned.
+schema_version: v1
+bundle: jaffle
+dialect: duckdb
+datasets:
+- name: customers
+  source:
+    type: sql
+    sql: >-
+      SELECT * FROM (VALUES (1, 'Ada', 'north'), (2, 'Grace', 'south'), (3, 'Edsger', 'north'),
+      (4, 'Barbara', 'south')) AS t(id, name, region)
+    columns:
+    - name: id
+      datatype: INT
+    - name: name
+      datatype: VARCHAR
+    - name: region
+      datatype: VARCHAR
+  key: [id]
+  relationships:
+  - name: purchases
+    target: sales
+    key:
+    - name: customer
+      expr: id
+- name: orders
+  source:
+    type: sql
+    sql: >-
+      SELECT * FROM (VALUES (1, 1, DATE '2026-01-03', 'completed', 12),
+      (2, 1, DATE '2026-01-17', 'completed', 30), (3, 2, DATE '2026-01-17', 'completed', 8),
+      (4, 3, DATE '2026-02-02', 'completed', 21), (5, 3, DATE '2026-02-09', 'returned', 15))
+      AS t(id, customer_id, ordered_at, status, amount)
+    columns:
+    - name: id
+      datatype: INT
+    - name: customer_id
+      datatype: INT
+    - name: ordered_at
+      datatype: DATE
+    - name: status
+      datatype: VARCHAR
+    - name: amount
+      datatype: INT
+  key: [id]
+  relationships:
+  - name: buyer
+    target: customer
+    key:
+    - name: id
+      expr: customer_id
+
+entities:
+- name: customer
+  key:
+  - name: id
+    datatype: INT
+  sources:
+  - dataset: customers
+    'on': id = :id
+  attributes: [name, region]
+
+constellations:
+- name: sales
+  roles:
+  - name: customer
+    datatype: INT
+  metrics:
+  - name: revenue
+    expr: SUM(orders.amount)
+  - name: order_count
+    expr: COUNT(orders.id)
+  facts:
+  - dataset: orders
+    roles:
+    - name: customer
+      expr: customer_id

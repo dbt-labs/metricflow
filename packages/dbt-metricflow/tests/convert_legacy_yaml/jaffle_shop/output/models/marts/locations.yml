@@ -1,0 +1,40 @@
+models:
+  - name: locations
+    description: |
+      Location dimension table. The grain of the table is one row per location.
+    columns:
+      - name: location_id
+      - name: location_name
+      - name: opened_date
+      - name: tax_rate
+
+# Converted by `metricflow-serve convert-legacy-yaml` from this file's MetricFlow v1 YAML.
+knowledge:
+  datasets:
+    - name: legacy.locations
+      description: |
+        Location dimension table. The grain of the table is one row per location.
+      source: ref('locations')
+      primary_key:
+        - location_id
+      calculations:
+        - name: msr_average_tax_rate
+          expr: AVG(tax_rate)
+      relationships:
+        - name: location
+          target: location
+          key:
+            - name: id
+              expr: location_id
+  entities:
+    - name: legacy.location
+      key:
+        - name: id
+      sources:
+        - dataset: locations
+          'on': location_id = :id
+      attributes:
+        - name: location_name
+          expr: locations.location_name
+        - name: opened_date
+          expr: locations.opened_date

@@ -1,0 +1,14 @@
+# The one type-checking config for every package. ty has no `extends`, and
+# `--config-file` replaces a project's own [tool.ty], so a package checked in its own environment
+# passes this file and gives its Python version and search paths as flags.
+
+[rules]
+# Close to mypy --strict, with ruff's ANN rules requiring the annotations.
+missing-type-argument = "error"
+unsound-assignment = "error"
+unsound-return-statement = "error"
+unsound-yield = "error"
+dynamic-function-decorator-return = "error"
+
+[terminal]
+error-on-warning = true

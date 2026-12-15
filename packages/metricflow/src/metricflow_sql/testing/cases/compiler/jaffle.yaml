@@ -1,0 +1,480 @@
+# Queries of the jaffle shop, `registries/jaffle.yaml`: customers 1-4, of whom 4 hasn't
+# ordered, and orders 1-5, of which 5 was returned. Each runs, and checks its `rows`.
+
+revenue_by_customer:
+  input: |-
+    SELECT name, AGG(purchases.revenue) AS revenue FROM customers GROUP BY name
+
+  rows: |-
+    name,revenue
+    Ada,42
+    Barbara,
+    Edsger,36
+    Grace,8
+  output: |-
+    SELECT
+      "customers"."name" AS "name",
+      MAX("purchases_by_group"."revenue") AS "revenue"
+    FROM (
+      SELECT
+        *
+      FROM (VALUES
+        (1, 'Ada', 'north'),
+        (2, 'Grace', 'south'),
+        (3, 'Edsger', 'north'),
+        (4, 'Barbara', 'south')) AS "t"("id", "name", "region")
+    ) AS "customers"
+    LEFT JOIN (
+      SELECT
+        "purchases_by_group"."_group" AS "_group",
+        "purchases_by_group"."revenue" AS "revenue"
+      FROM (
+        SELECT
+          "orders"."_group",
+          "orders"."revenue"
+        FROM (
+          SELECT
+            "_rows"."_group" AS "_group",
+            SUM("orders"."amount") AS "revenue"
+          FROM (
+            SELECT
+              *
+            FROM (VALUES
+              (1, 1, CAST('2026-01-03' AS DATE), 'completed', 12),
+              (2, 1, CAST('2026-01-17' AS DATE), 'completed', 30),
+              (3, 2, CAST('2026-01-17' AS DATE), 'completed', 8),
+              (4, 3, CAST('2026-02-02' AS DATE), 'completed', 21),
+              (5, 3, CAST('2026-02-09' AS DATE), 'returned', 15)) AS "t"("id", "customer_id", "ordered_at", "status", "amount")
+          ) AS "orders"
+          INNER JOIN (
+            SELECT
+              "customers"."name" AS "_group",
+              "customers"."id" AS "_customer"
+            FROM (
+              SELECT
+                *
+              FROM (VALUES
+                (1, 'Ada', 'north'),
+                (2, 'Grace', 'south'),
+                (3, 'Edsger', 'north'),
+                (4, 'Barbara', 'south')) AS "t"("id", "name", "region")
+            ) AS "customers"
+            GROUP BY
+              "customers"."name",
+              "customers"."id"
+          ) AS "_rows"
+            ON "orders"."customer_id" = "_rows"."_customer"
+          GROUP BY
+            "_rows"."_group"
+        ) AS "orders"
+      ) AS "purchases_by_group"
+    ) AS "purchases_by_group"
+      ON "customers"."name" IS NOT DISTINCT FROM "purchases_by_group"."_group"
+    GROUP BY
+      "customers"."name"
+revenue_and_orders_by_region:
+  input: |-
+    SELECT region, AGG(purchases.revenue) AS revenue, AGG(purchases.order_count) AS orders
+    FROM customers GROUP BY region
+
+  rows: |-
+    region,revenue,orders
+    north,78,4
+    south,8,1
+  output: |-
+    SELECT
+      "customers"."region" AS "region",
+      MAX("purchases_by_group"."revenue") AS "revenue",
+      MAX("purchases_by_group"."order_count") AS "orders"
+    FROM (
+      SELECT
+        *
+      FROM (VALUES
+        (1, 'Ada', 'north'),
+        (2, 'Grace', 'south'),
+        (3, 'Edsger', 'north'),
+        (4, 'Barbara', 'south')) AS "t"("id", "name", "region")
+    ) AS "customers"
+    LEFT JOIN (
+      SELECT
+        "purchases_by_group"."_group" AS "_group",
+        "purchases_by_group"."revenue" AS "revenue",
+        "purchases_by_group"."order_count" AS "order_count"
+      FROM (
+        SELECT
+          "orders"."_group",
+          "orders"."revenue",
+          "orders"."order_count"
+        FROM (
+          SELECT
+            "_rows"."_group" AS "_group",
+            SUM("orders"."amount") AS "revenue",
+            COUNT("orders"."id") AS "order_count"
+          FROM (
+            SELECT
+              *
+            FROM (VALUES
+              (1, 1, CAST('2026-01-03' AS DATE), 'completed', 12),
+              (2, 1, CAST('2026-01-17' AS DATE), 'completed', 30),
+              (3, 2, CAST('2026-01-17' AS DATE), 'completed', 8),
+              (4, 3, CAST('2026-02-02' AS DATE), 'completed', 21),
+              (5, 3, CAST('2026-02-09' AS DATE), 'returned', 15)) AS "t"("id", "customer_id", "ordered_at", "status", "amount")
+          ) AS "orders"
+          INNER JOIN (
+            SELECT
+              "customers"."region" AS "_group",
+              "customers"."id" AS "_customer"
+            FROM (
+              SELECT
+                *
+              FROM (VALUES
+                (1, 'Ada', 'north'),
+                (2, 'Grace', 'south'),
+                (3, 'Edsger', 'north'),
+                (4, 'Barbara', 'south')) AS "t"("id", "name", "region")
+            ) AS "customers"
+            GROUP BY
+              "customers"."region",
+              "customers"."id"
+          ) AS "_rows"
+            ON "orders"."customer_id" = "_rows"."_customer"
+          GROUP BY
+            "_rows"."_group"
+        ) AS "orders"
+      ) AS "purchases_by_group"
+    ) AS "purchases_by_group"
+      ON "customers"."region" IS NOT DISTINCT FROM "purchases_by_group"."_group"
+    GROUP BY
+      "customers"."region"
+revenue_of_one_customer:
+  input: |-
+    SELECT AGG(purchases.revenue) AS revenue FROM customers WHERE id = 1
+
+  rows: |-
+    revenue
+    42
+  output: |-
+    SELECT
+      CASE
+        WHEN COUNT(*) = 0
+        THEN (
+          SELECT
+            "_empty"."revenue" AS "revenue"
+          FROM (
+            SELECT
+              "orders"."revenue"
+            FROM (
+              SELECT
+                SUM("orders"."amount") AS "revenue"
+              FROM (
+                SELECT
+                  *
+                FROM (VALUES
+                  (1, 1, CAST('2026-01-03' AS DATE), 'completed', 12),
+                  (2, 1, CAST('2026-01-17' AS DATE), 'completed', 30),
+                  (3, 2, CAST('2026-01-17' AS DATE), 'completed', 8),
+                  (4, 3, CAST('2026-02-02' AS DATE), 'completed', 21),
+                  (5, 3, CAST('2026-02-09' AS DATE), 'returned', 15)) AS "t"("id", "customer_id", "ordered_at", "status", "amount")
+              ) AS "orders"
+              WHERE
+                FALSE
+            ) AS "orders"
+          ) AS "_empty"
+        )
+        ELSE MAX("purchases_by_group"."revenue")
+      END AS "revenue"
+    FROM (
+      SELECT
+        *
+      FROM (VALUES
+        (1, 'Ada', 'north'),
+        (2, 'Grace', 'south'),
+        (3, 'Edsger', 'north'),
+        (4, 'Barbara', 'south')) AS "t"("id", "name", "region")
+    ) AS "customers"
+    LEFT JOIN (
+      SELECT
+        "purchases_by_group"."revenue" AS "revenue"
+      FROM (
+        SELECT
+          "orders"."revenue"
+        FROM (
+          SELECT
+            SUM("orders"."amount") AS "revenue"
+          FROM (
+            SELECT
+              *
+            FROM (VALUES
+              (1, 1, CAST('2026-01-03' AS DATE), 'completed', 12),
+              (2, 1, CAST('2026-01-17' AS DATE), 'completed', 30),
+              (3, 2, CAST('2026-01-17' AS DATE), 'completed', 8),
+              (4, 3, CAST('2026-02-02' AS DATE), 'completed', 21),
+              (5, 3, CAST('2026-02-09' AS DATE), 'returned', 15)) AS "t"("id", "customer_id", "ordered_at", "status", "amount")
+          ) AS "orders"
+          INNER JOIN (
+            SELECT
+              "customers"."id" AS "_customer"
+            FROM (
+              SELECT
+                *
+              FROM (VALUES
+                (1, 'Ada', 'north'),
+                (2, 'Grace', 'south'),
+                (3, 'Edsger', 'north'),
+                (4, 'Barbara', 'south')) AS "t"("id", "name", "region")
+            ) AS "customers"
+            WHERE
+              "customers"."id" = 1
+            GROUP BY
+              "customers"."id"
+          ) AS "_rows"
+            ON "orders"."customer_id" = "_rows"."_customer"
+        ) AS "orders"
+      ) AS "purchases_by_group"
+    ) AS "purchases_by_group"
+      ON TRUE
+    WHERE
+      "customers"."id" = 1
+no_orders:
+  input: |-
+    SELECT AGG(purchases.revenue) AS revenue FROM customers WHERE id = 4
+
+  rows: |
+    revenue
+  output: |-
+    SELECT
+      CASE
+        WHEN COUNT(*) = 0
+        THEN (
+          SELECT
+            "_empty"."revenue" AS "revenue"
+          FROM (
+            SELECT
+              "orders"."revenue"
+            FROM (
+              SELECT
+                SUM("orders"."amount") AS "revenue"
+              FROM (
+                SELECT
+                  *
+                FROM (VALUES
+                  (1, 1, CAST('2026-01-03' AS DATE), 'completed', 12),
+                  (2, 1, CAST('2026-01-17' AS DATE), 'completed', 30),
+                  (3, 2, CAST('2026-01-17' AS DATE), 'completed', 8),
+                  (4, 3, CAST('2026-02-02' AS DATE), 'completed', 21),
+                  (5, 3, CAST('2026-02-09' AS DATE), 'returned', 15)) AS "t"("id", "customer_id", "ordered_at", "status", "amount")
+              ) AS "orders"
+              WHERE
+                FALSE
+            ) AS "orders"
+          ) AS "_empty"
+        )
+        ELSE MAX("purchases_by_group"."revenue")
+      END AS "revenue"
+    FROM (
+      SELECT
+        *
+      FROM (VALUES
+        (1, 'Ada', 'north'),
+        (2, 'Grace', 'south'),
+        (3, 'Edsger', 'north'),
+        (4, 'Barbara', 'south')) AS "t"("id", "name", "region")
+    ) AS "customers"
+    LEFT JOIN (
+      SELECT
+        "purchases_by_group"."revenue" AS "revenue"
+      FROM (
+        SELECT
+          "orders"."revenue"
+        FROM (
+          SELECT
+            SUM("orders"."amount") AS "revenue"
+          FROM (
+            SELECT
+              *
+            FROM (VALUES
+              (1, 1, CAST('2026-01-03' AS DATE), 'completed', 12),
+              (2, 1, CAST('2026-01-17' AS DATE), 'completed', 30),
+              (3, 2, CAST('2026-01-17' AS DATE), 'completed', 8),
+              (4, 3, CAST('2026-02-02' AS DATE), 'completed', 21),
+              (5, 3, CAST('2026-02-09' AS DATE), 'returned', 15)) AS "t"("id", "customer_id", "ordered_at", "status", "amount")
+          ) AS "orders"
+          INNER JOIN (
+            SELECT
+              "customers"."id" AS "_customer"
+            FROM (
+              SELECT
+                *
+              FROM (VALUES
+                (1, 'Ada', 'north'),
+                (2, 'Grace', 'south'),
+                (3, 'Edsger', 'north'),
+                (4, 'Barbara', 'south')) AS "t"("id", "name", "region")
+            ) AS "customers"
+            WHERE
+              "customers"."id" = 4
+            GROUP BY
+              "customers"."id"
+          ) AS "_rows"
+            ON "orders"."customer_id" = "_rows"."_customer"
+        ) AS "orders"
+      ) AS "purchases_by_group"
+    ) AS "purchases_by_group"
+      ON TRUE
+    WHERE
+      "customers"."id" = 4
+customer_entity:
+  input: |-
+    SELECT id, name, region FROM customer
+
+  rows: |-
+    id,name,region
+    1,Ada,north
+    2,Grace,south
+    3,Edsger,north
+    4,Barbara,south
+  output: |-
+    SELECT
+      "customer"."id" AS "id",
+      "customers"."name" AS "name",
+      "customers"."region" AS "region"
+    FROM (
+      SELECT
+        "customers"."id" AS "id"
+      FROM (
+        SELECT
+          *
+        FROM (VALUES
+          (1, 'Ada', 'north'),
+          (2, 'Grace', 'south'),
+          (3, 'Edsger', 'north'),
+          (4, 'Barbara', 'south')) AS "t"("id", "name", "region")
+      ) AS "customers"
+      WHERE
+        NOT "customers"."id" IS NULL
+      GROUP BY
+        "customers"."id"
+    ) AS "customer"
+    LEFT JOIN (
+      SELECT
+        *
+      FROM (VALUES
+        (1, 'Ada', 'north'),
+        (2, 'Grace', 'south'),
+        (3, 'Edsger', 'north'),
+        (4, 'Barbara', 'south')) AS "t"("id", "name", "region")
+    ) AS "customers"
+      ON "customers"."id" = "customer"."id"
+order_buyer:
+  input: |-
+    SELECT id, buyer.name AS buyer FROM orders WHERE status = 'completed'
+
+  rows: |-
+    id,buyer
+    1,Ada
+    2,Ada
+    3,Grace
+    4,Edsger
+  output: |-
+    SELECT
+      "orders"."id" AS "id",
+      "buyer"."name" AS "buyer"
+    FROM (
+      SELECT
+        *
+      FROM (VALUES
+        (1, 1, CAST('2026-01-03' AS DATE), 'completed', 12),
+        (2, 1, CAST('2026-01-17' AS DATE), 'completed', 30),
+        (3, 2, CAST('2026-01-17' AS DATE), 'completed', 8),
+        (4, 3, CAST('2026-02-02' AS DATE), 'completed', 21),
+        (5, 3, CAST('2026-02-09' AS DATE), 'returned', 15)) AS "t"("id", "customer_id", "ordered_at", "status", "amount")
+    ) AS "orders"
+    LEFT JOIN (
+      SELECT
+        *
+      FROM (VALUES
+        (1, 'Ada', 'north'),
+        (2, 'Grace', 'south'),
+        (3, 'Edsger', 'north'),
+        (4, 'Barbara', 'south')) AS "t"("id", "name", "region")
+    ) AS "buyer"
+      ON "buyer"."id" = "orders"."customer_id"
+    WHERE
+      "orders"."status" = 'completed'
+revenue_ranked:
+  input: |-
+    SELECT name, AGG(purchases.revenue) AS revenue, RANK() OVER (ORDER BY AGG(purchases.revenue) DESC) AS rank
+    FROM customers GROUP BY name
+  rows: |-
+    name,revenue,rank
+    Ada,42,1
+    Barbara,,4
+    Edsger,36,2
+    Grace,8,3
+  output: |-
+    SELECT
+      "aggregated"."name" AS "name",
+      "aggregated"."revenue" AS "revenue",
+      RANK() OVER (ORDER BY "aggregated"."revenue" DESC) AS "rank"
+    FROM (
+      SELECT
+        "customers"."name" AS "name",
+        MAX("purchases_by_group"."revenue") AS "revenue"
+      FROM (
+        SELECT
+          *
+        FROM (VALUES
+          (1, 'Ada', 'north'),
+          (2, 'Grace', 'south'),
+          (3, 'Edsger', 'north'),
+          (4, 'Barbara', 'south')) AS "t"("id", "name", "region")
+      ) AS "customers"
+      LEFT JOIN (
+        SELECT
+          "purchases_by_group"."_group" AS "_group",
+          "purchases_by_group"."revenue" AS "revenue"
+        FROM (
+          SELECT
+            "orders"."_group",
+            "orders"."revenue"
+          FROM (
+            SELECT
+              "_rows"."_group" AS "_group",
+              SUM("orders"."amount") AS "revenue"
+            FROM (
+              SELECT
+                *
+              FROM (VALUES
+                (1, 1, CAST('2026-01-03' AS DATE), 'completed', 12),
+                (2, 1, CAST('2026-01-17' AS DATE), 'completed', 30),
+                (3, 2, CAST('2026-01-17' AS DATE), 'completed', 8),
+                (4, 3, CAST('2026-02-02' AS DATE), 'completed', 21),
+                (5, 3, CAST('2026-02-09' AS DATE), 'returned', 15)) AS "t"("id", "customer_id", "ordered_at", "status", "amount")
+            ) AS "orders"
+            INNER JOIN (
+              SELECT
+                "customers"."name" AS "_group",
+                "customers"."id" AS "_customer"
+              FROM (
+                SELECT
+                  *
+                FROM (VALUES
+                  (1, 'Ada', 'north'),
+                  (2, 'Grace', 'south'),
+                  (3, 'Edsger', 'north'),
+                  (4, 'Barbara', 'south')) AS "t"("id", "name", "region")
+              ) AS "customers"
+              GROUP BY
+                "customers"."name",
+                "customers"."id"
+            ) AS "_rows"
+              ON "orders"."customer_id" = "_rows"."_customer"
+            GROUP BY
+              "_rows"."_group"
+          ) AS "orders"
+        ) AS "purchases_by_group"
+      ) AS "purchases_by_group"
+        ON "customers"."name" IS NOT DISTINCT FROM "purchases_by_group"."_group"
+      GROUP BY
+        "customers"."name"
+    ) AS "aggregated"

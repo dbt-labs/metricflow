@@ -1,0 +1,67 @@
+models:
+  - name: orders_daily
+    description: "One row per day with orders: counts and order value."
+    columns:
+      - name: metric_time_day
+        description: The day the orders were placed.
+        data_tests:
+          - not_null
+          - unique
+      - name: orders
+        description: Count of orders.
+      - name: new_customer_orders
+        description: Count of orders that were a customer's first.
+      - name: order_total
+        description: Sum of total order amount. Includes tax + revenue.
+      - name: food_orders
+        description: Count of orders that contain food order items.
+      - name: drink_orders
+        description: Count of orders that contain drink order items.
+
+  - name: revenue_daily
+    description: "One row per day with orders: revenue, split by food and drink."
+    columns:
+      - name: metric_time_day
+        description: The day the items were ordered.
+        data_tests:
+          - not_null
+          - unique
+      - name: revenue
+        description: Revenue from order items. Excludes tax.
+      - name: food_revenue_pct
+        description: The % of order revenue from food.
+      - name: drink_revenue_pct
+        description: The % of order revenue from drinks.
+      - name: food_revenue
+        description: The revenue from food in each order.
+      - name: drink_revenue
+        description: The revenue from drinks in each order.
+    data_tests:
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "food_revenue + drink_revenue = revenue"
+
+  - name: customer_360
+    description: "One row per customer: attributes, lifetime order counts and spend."
+    columns:
+      - name: customer_id
+        description: The customer's id, from the `customer` entity.
+        data_tests:
+          - not_null
+          - unique
+      - name: customer_name
+        description: The customer's full name.
+      - name: customer_type
+        description: "'new' if the customer has only placed one order, else 'returning'."
+      - name: first_ordered_at
+        description: When the customer placed their first order.
+      - name: last_ordered_at
+        description: When the customer placed their most recent order.
+      - name: lifetime_spend
+        description: Gross customer lifetime spend inclusive of taxes.
+      - name: count_lifetime_orders
+        description: Total count of orders per customer.
+      - name: lifetime_spend_pretax
+        description: Customer's lifetime spend before tax.
+      - name: average_order_value
+        description: LTV pre-tax / number of orders.

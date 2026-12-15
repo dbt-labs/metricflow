@@ -1,0 +1,28 @@
+models:
+  - name: stg_orders
+    description: Order data with basic cleaning and transformation applied, one row per order.
+    data_tests:
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "order_total - tax_paid = subtotal"
+    columns:
+      - name: order_id
+        description: The unique key for each order.
+        data_tests: [not_null, unique]
+      - name: location_id
+        description: The foreign key relating to the shop the order was placed at.
+      - name: customer_id
+        description: The foreign key relating to the customer who placed the order.
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('stg_customers')
+                field: customer_id
+      - name: subtotal
+        description: The amount of the order in USD, before tax.
+      - name: tax_paid
+        description: The tax paid on the order in USD.
+      - name: order_total
+        description: The total amount of the order in USD including tax.
+      - name: ordered_at
+        description: The timestamp the order was placed at.

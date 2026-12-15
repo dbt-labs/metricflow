@@ -1,0 +1,24 @@
+knowledge:
+  datasets:
+    - name: calendar
+      label: Calendar
+      description: One row per calendar day, from 2000-01-01 to 2030-01-01.
+      source: ref('calendar')
+      primary_key: [day]
+      calculations:
+        - name: week
+          label: Week
+          description: The first day of the week the day falls in.
+          expr: DATE_TRUNC('week', day)
+        - name: month
+          label: Month
+          description: The first day of the month the day falls in.
+          expr: DATE_TRUNC('month', day)
+        - name: quarter
+          label: Quarter
+          description: The first day of the quarter the day falls in.
+          expr: DATE_TRUNC('quarter', day)
+        - name: year
+          label: Year
+          description: The first day of the year the day falls in.
+          expr: DATE_TRUNC('year', day)

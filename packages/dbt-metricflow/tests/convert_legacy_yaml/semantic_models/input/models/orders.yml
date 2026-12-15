@@ -1,0 +1,41 @@
+version: 2
+
+models:
+  - name: orders
+    columns:
+      - name: order_id
+        data_type: integer
+      - name: customer_id
+      - name: amount
+
+semantic_models:
+  - name: orders
+    model: ref('orders')
+    config:
+      meta: {owner: sales}
+    defaults:
+      agg_time_dimension: ordered_at
+    entities:
+      - name: order
+        type: primary
+        expr: order_id
+      - name: customer
+        type: foreign
+        expr: customer_id
+    dimensions:
+      - name: ordered_at
+        type: time
+        expr: CAST('2025-01-01' AS DATE)
+        type_params:
+          time_granularity: day
+      - name: is_large
+        type: categorical
+        expr: amount > 100
+    measures:
+      - name: revenue
+        agg: sum
+        expr: amount
+      - name: order_count
+        agg: sum
+        expr: 1
+        create_metric: true

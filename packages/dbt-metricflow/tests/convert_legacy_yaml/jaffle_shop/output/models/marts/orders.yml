@@ -1,0 +1,125 @@
+models:
+  - name: orders
+    description: Order overview data mart, offering key details for each order inlcluding if it's a customer's first order and a food vs. drink item breakdown. One row per order.
+    columns:
+      - name: order_id
+        description: The unique key of the orders mart.
+        data_tests:
+          - not_null
+          - unique
+      - name: customer_id
+        description: The foreign key relating to the customer who placed the order.
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('stg_customers')
+                field: customer_id
+      - name: location_id
+      - name: order_total
+        description: The total amount of the order in USD including tax.
+      - name: ordered_at
+        description: The timestamp the order was placed at.
+      - name: order_cost
+        description: The sum of supply expenses to fulfill the order.
+      - name: is_food_order
+        description: A boolean indicating if this order included any food items.
+      - name: is_drink_order
+        description: A boolean indicating if this order included any drink items.
+      - name: customer_order_number
+
+      - name: tax_paid
+unit_tests:
+  - name: test_order_items_compute_to_bools_correctly
+    description: "Test that the counts of drinks and food orders convert to booleans properly."
+    model: orders
+    given:
+      - input: ref('order_items')
+        rows:
+          - {order_id: 1, order_item_id: 1, is_drink_item: false, is_food_item: true}
+          - {order_id: 1, order_item_id: 2, is_drink_item: true, is_food_item: false}
+          - {order_id: 2, order_item_id: 3, is_drink_item: false, is_food_item: true}
+      - input: ref('stg_orders')
+        rows:
+          - {order_id: 1}
+          - {order_id: 2}
+    expect:
+      rows:
+        - {order_id: 1, count_food_items: 1, count_drink_items: 1, is_drink_order: true, is_food_order: true}
+        - {order_id: 2, count_food_items: 1, count_drink_items: 0, is_drink_order: false, is_food_order: true}
+
+# Converted by `metricflow-serve convert-legacy-yaml` from this file's MetricFlow v1 YAML.
+knowledge:
+  datasets:
+    - name: legacy.orders
+      description: Order overview data mart, offering key details for each order inlcluding if it's a customer's first order and a food vs. drink item breakdown. One row per order.
+      source: ref('orders')
+      primary_key:
+        - order_id
+      calculations:
+        - name: msr_order_cost
+          expr: SUM(order_cost)
+        - name: msr_order_total
+          expr: SUM(order_total)
+        - name: msr_orders
+          expr: SUM(1)
+        - name: new_customer_orders
+          expr: |-
+            SUM(1) FILTER(WHERE customer_order_number = 1
+            )
+        - name: large_orders
+          expr: |-
+            SUM(1) FILTER(WHERE order_total >= 20
+            )
+        - name: food_orders
+          expr: |-
+            SUM(1) FILTER(WHERE is_food_order = true
+            )
+        - name: drink_orders
+          expr: |-
+            SUM(1) FILTER(WHERE is_drink_order = true
+            )
+        - name: msr_tax_paid
+          expr: SUM(tax_paid)
+      relationships:
+        - name: rel_order_id
+          target: order_id
+          key:
+            - name: id
+              expr: order_id
+        - name: customer
+          target: customer
+          key:
+            - name: id
+              expr: customer_id
+        - name: location
+          target: location
+          key:
+            - name: id
+              expr: location_id
+  entities:
+    - name: legacy.order_id
+      key:
+        - name: id
+      sources:
+        - dataset: orders
+          'on': order_id = :id
+      attributes:
+        - name: order_total_dim
+          description: The total amount of the order in USD including tax.
+          expr: orders.order_total
+        - name: ordered_at
+          description: The timestamp the order was placed at.
+          expr: orders.ordered_at
+        - name: is_food_order
+          description: A boolean indicating if this order included any food items.
+          expr: orders.is_food_order
+        - name: is_drink_order
+          description: A boolean indicating if this order included any drink items.
+          expr: orders.is_drink_order
+        - name: customer_order_number
+          expr: orders.customer_order_number
+        - name: customer
+          expr: orders.customer
+        - name: location
+          expr: orders.location
+      description: The unique key of the orders mart.

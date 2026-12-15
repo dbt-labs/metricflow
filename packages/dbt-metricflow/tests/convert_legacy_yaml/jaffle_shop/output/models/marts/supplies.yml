@@ -1,0 +1,39 @@
+models:
+  - name: supplies
+    description: |
+      Supplies dimension table. The grain of the table is one row per supply and product combination.
+    columns:
+      - name: supply_uuid
+      - name: supply_id
+      - name: product_id
+      - name: supply_name
+      - name: supply_cost
+      - name: is_perishable_supply
+
+# Converted by `metricflow-serve convert-legacy-yaml` from this file's MetricFlow v1 YAML.
+knowledge:
+  datasets:
+    - name: legacy.supplies
+      description: |
+        Supplies dimension table. The grain of the table is one row per supply and product combination.
+      source: ref('supplies')
+      primary_key:
+        - supply_uuid
+  entities:
+    - name: legacy.supply
+      key:
+        - name: id
+      sources:
+        - dataset: supplies
+          'on': supply_uuid = :id
+      attributes:
+        - name: supply_id
+          expr: supplies.supply_id
+        - name: product_id
+          expr: supplies.product_id
+        - name: supply_name
+          expr: supplies.supply_name
+        - name: supply_cost
+          expr: supplies.supply_cost
+        - name: is_perishable_supply
+          expr: supplies.is_perishable_supply

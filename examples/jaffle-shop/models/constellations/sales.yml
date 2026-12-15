@@ -1,0 +1,109 @@
+knowledge:
+  constellations:
+    - name: sales
+      label: Sales
+      description: Orders, order items and tweets, queryable as one table.
+
+      roles:
+        - name: ordered_at
+          label: Ordered At
+          description: >-
+            When the activity happened: an order's timestamp, a line item's or a
+            tweet's. A customer is counted at their first order.
+          datatype: TIMESTAMP
+        - name: ordered_on
+          label: Ordered On
+          description: >-
+            The calendar day the activity happened. A reference to the date spine,
+            so queries can group by `ordered_on.month` or fill gaps with `WITH FILL`.
+          datatype: REF(calendar)
+        - name: customer
+          label: Customer
+          description: The customer the activity belongs to.
+          datatype: REF(customer)
+        - name: location
+          label: Location
+          description: The shop the order was placed at. Only orders carry one.
+          datatype: REF(locations)
+        - name: product
+          label: Product
+          description: The product that was ordered. Only line items carry one.
+          datatype: REF(products)
+
+      facts:
+        - dataset: orders
+          roles:
+            - { name: ordered_at, expr: ordered_at }
+            - { name: ordered_on, expr: ordered_on }
+            - { name: customer, expr: customer }
+            - { name: location, expr: location }
+        - dataset: order_items
+          roles:
+            - { name: ordered_at, expr: ordered_at }
+            - { name: ordered_on, expr: ordered_on }
+            # Line items reach the customer through their order.
+            - { name: customer, expr: order.customer }
+            - { name: location, expr: order.location }
+            - { name: product, expr: product }
+        - dataset: locations
+          roles:
+            - { name: location, expr: location }
+        # Tweets aren't related to orders. They only share a customer and a time.
+        - dataset: tweets
+          roles:
+            - { name: ordered_at, expr: tweeted_at }
+            - { name: ordered_on, expr: tweeted_on }
+            - { name: customer, expr: customer }
+
+      metrics:
+        - name: orders
+          expr: AGG(orders.order_count)
+        - name: new_customer_orders
+          expr: AGG(orders.new_customer_order_count)
+        - name: large_orders
+          expr: AGG(orders.large_order_count)
+        - name: food_orders
+          expr: AGG(order_items.food_order_count)
+        - name: drink_orders
+          expr: AGG(order_items.drink_order_count)
+        - name: order_total
+          expr: AGG(orders.order_total_amount)
+        - name: subtotal
+          expr: AGG(orders.subtotal_amount)
+        - name: tax_paid
+          expr: AGG(orders.tax_paid_total)
+        - name: order_cost
+          label: Order Cost
+          description: The cost for each order item. Cost is calculated as a sum of the supply cost for each order item.
+          expr: AGG(order_items.supply_cost_total)
+
+        - name: revenue
+          expr: AGG(order_items.revenue)
+        - name: median_revenue
+          label: Median Revenue
+          description: The median revenue generated for each order item. Excludes tax.
+          expr: AGG(order_items.median_revenue)
+
+        - name: customers
+          expr: AGG(orders.customer_count)
+
+        - name: average_tax_rate
+          label: Average Tax Rate
+          description: Average tax rate.
+          expr: AGG(locations.average_tax_rate)
+
+        # Spans two facts: revenue from order_items, cost from orders.
+        - name: order_gross_profit
+          label: Order Gross Profit
+          description: Gross profit from each order.
+          expr: AGG(revenue) - AGG(order_cost)
+
+        - name: tweets
+          expr: AGG(tweets.tweet_count)
+        - name: complaints
+          expr: AGG(tweets.complaint_count)
+        # Spans two unrelated facts: complaints from tweets, orders from orders.
+        - name: complaints_per_100_orders
+          label: Complaints per 100 Orders
+          description: Negative tweets for every 100 orders.
+          expr: 100.0 * AGG(complaints) / AGG(orders)

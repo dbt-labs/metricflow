@@ -1,0 +1,21 @@
+version: 2
+
+models:
+  - name: customers
+    description: One row per customer.
+    columns:
+      - name: customer_id
+        data_type: integer
+      - name: plan
+        description: The customer's subscription plan.
+
+semantic_models:
+  - name: customers
+    model: ref('customers')
+    entities:
+      - name: customer
+        type: primary
+        expr: customer_id
+    dimensions:
+      - name: plan
+        type: categorical

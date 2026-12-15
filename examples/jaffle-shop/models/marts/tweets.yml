@@ -1,0 +1,28 @@
+knowledge:
+  datasets:
+    - name: tweets
+      label: Tweets
+      description: One row per tweet about the shop. A tweet names a customer, but not an order.
+      source: ref('stg_tweets')
+      primary_key: [tweet_id]
+      relationships:
+        - name: customer
+          label: Customer
+          description: The customer who tweeted.
+          target: customer
+          key: [{ name: id, expr: customer_id }]
+        - name: tweeted_on
+          label: Tweeted On
+          description: The calendar day the tweet was posted.
+          target: calendar
+          key: [{ name: day, expr: CAST(tweeted_at AS DATE) }]
+          always_matches: true
+      calculations:
+        - name: tweet_count
+          label: Tweets
+          description: Count of tweets.
+          expr: COUNT(*)
+        - name: complaint_count
+          label: Complaints
+          description: Count of negative tweets.
+          expr: COUNT(*) FILTER (WHERE content LIKE 'Jaffle Shop again.%')

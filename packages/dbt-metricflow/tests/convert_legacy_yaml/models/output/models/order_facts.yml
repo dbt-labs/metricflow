@@ -1,0 +1,80 @@
+version: 2
+
+models:
+  - name: order_facts
+    description: The shop's orders.
+    columns:
+      - name: order_id
+      - name: customer_id
+      - name: ordered_at
+      - name: amount
+
+# Converted by `metricflow-serve convert-legacy-yaml` from this file's MetricFlow v1 YAML.
+knowledge:
+  datasets:
+    - name: legacy.order_facts
+      description: The shop's orders.
+      meta:
+        owner: sales
+      source: ref('order_facts')
+      primary_key:
+        - order_id
+      calculations:
+        - name: msr_revenue
+          expr: SUM(amount)
+        - name: monthly_revenue
+          expr: |-
+            ARG_MIN(
+              SUM(AGG(msr_revenue)) OVER (
+                PARTITION BY EXCLUDING ordered_at, DATE_TRUNC('MONTH', ordered_at)
+                ORDER BY ordered_at
+                ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+              ) PER (metric_time.date_day WITH FILL),
+              ordered_at
+            )
+        - name: msr_order_count
+          expr: SUM(1)
+        - name: large_revenue
+          expr: SUM(amount) FILTER(WHERE amount > 100)
+      relationships:
+        - name: rel_order_id
+          target: order_id
+          key:
+            - name: id
+              expr: order_id
+        - name: metric_time
+          target: time_spine__day
+          key:
+            - name: date_day
+              expr: ordered_at
+          always_matches: true
+    - name: legacy.order_facts__offset_1_week
+      description: The shop's orders.
+      meta:
+        owner: sales
+      source: ref('order_facts')
+      primary_key:
+        - order_id
+      calculations:
+        - name: msr_revenue
+          expr: SUM(amount)
+      relationships:
+        - name: rel_order_id
+          target: order_id
+          key:
+            - name: id
+              expr: order_id
+  entities:
+    - name: legacy.order_id
+      key:
+        - name: id
+      sources:
+        - dataset: order_facts
+          'on': order_id = :id
+      attributes:
+        - name: ordered_at
+          expr: order_facts.ordered_at
+        - name: is_large
+          expr: order_facts.amount > 100
+        - name: customer
+          expr: order_facts.customer_id

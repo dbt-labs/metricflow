@@ -1,0 +1,7 @@
+shop:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      # The relations the semantics name are in this file's catalog, `shop`.
+      path: shop.duckdb

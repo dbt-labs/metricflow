@@ -1,0 +1,86 @@
+[project]
+name = "dbt-metricflow-sql"
+# A placeholder: a release sets its tag's version, with scripts/set_version.py.
+version = "0.0.0"
+description = "dbt v1 plugin for MetricFlow"
+# Its PyPI page: README.md is for this repository.
+readme = "PYPI.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.9"
+classifiers = [
+    "Programming Language :: Python :: 3",
+]
+dependencies = [
+    "dbt-core>=1.9",
+    # Validates the fragments it builds; dbt-core requires it too.
+    "jsonschema>=4.19",
+    # Reads agents and evals as dbt v2 reads YAML; dbt-core requires it too.
+    "pyyaml>=6.0",
+    "sqlglot>=30.33.0",
+]
+
+[project.scripts]
+# The commands dbt's own CLI can't be extended with, e.g. `dbtsl publish`.
+dbtsl = "dbt_metricflow_sql.cli:main"
+
+[project.optional-dependencies]
+# The MetricFlow server it runs by default, which needs no Python of its own: only projects with
+# MetricFlow models run one. Pinned to this release's own version, which scripts/set_version.py
+# sets, so upgrading the plugin upgrades its server too: unpinned, pip keeps whichever is installed.
+sidecar = ["metricflow-sql-sidecar==0.0.0"]
+# `dbtsl eval`'s agents and judges, on the user's own Anthropic and OpenAI keys. Their SDKs need
+# Python 3.10 or later, so on 3.9 the extra installs nothing and `dbtsl eval` says why it can't run.
+evals = [
+    "anthropic>=2.3; python_version >= '3.10'",
+    "openai>=3.40; python_version >= '3.10'",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+# The docs' `llms-full.txt`, for `dbtsl docs`, which `task mfsql:bundle-docs` writes into the package,
+# from packages/metricflow/docs, and git ignores. Both targets: `uv build` builds the wheel from the sdist.
+[tool.hatch.build]
+artifacts = ["src/dbt_metricflow_sql/llms-full.txt"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dbt_metricflow_sql"]
+
+# Only the package: not its tests, which need the rest of MetricFlow SQL to run.
+[tool.hatch.build.targets.sdist]
+only-include = ["src"]
+
+# Its tests, `tests/`, run in this environment, against a real metricflow-sql server, which needs a
+# newer Python than the plugin.
+[dependency-groups]
+dev = [
+    "anthropic>=2.3",
+    "dbt-duckdb>=1.9",
+    # Editable, for metricflow_sql.testing, which its wheel leaves out.
+    "metricflow-sql[server,lookml,yaml]",
+    "metricflow-sql-sidecar",
+    "openai>=3.40",
+    "pytest>=8.0",
+    "ty==0.0.101",
+    "types-jsonschema>=4.19",
+    "types-pyyaml>=6.0",
+]
+
+[tool.uv.dependency-groups]
+dev = { requires-python = ">=3.12" }
+
+[tool.uv.sources]
+metricflow-sql = { path = "../metricflow", editable = true }
+metricflow-sql-sidecar = { path = "../metricflow-sidecar" }
+
+# Its tests import their own helpers as `tests.*`.
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = ["--import-mode=importlib", "-p", "metricflow_sql.testing.plugin"]
+
+[tool.ruff]
+extend = "../../ruff.toml"
+target-version = "py39"

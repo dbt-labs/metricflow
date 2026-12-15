@@ -1,0 +1,8 @@
+eval_spec_errors:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: eval_spec_errors.duckdb
+      schema: main
+      threads: 1

@@ -1,0 +1,74 @@
+models:
+  - name: customers
+    description: Customer overview data mart, offering key details for each unique customer. One row per customer.
+    columns:
+      - name: customer_id
+        description: The unique key of the orders mart.
+        data_tests:
+          - not_null
+          - unique
+      - name: customer_name
+        description: Customers' full name.
+      - name: count_lifetime_orders
+        description: Total number of orders a customer has ever placed.
+      - name: first_ordered_at
+        description: The timestamp when a customer placed their first order.
+      - name: last_ordered_at
+        description: The timestamp of a customer's most recent order.
+      - name: lifetime_spend_pretax
+        description: The sum of all the pre-tax subtotals of every order a customer has placed.
+      - name: lifetime_tax_paid
+        description: The sum of all the tax portion of every order a customer has placed.
+      - name: lifetime_spend
+        description: The sum of all the order totals (including tax) that a customer has ever placed.
+      - name: customer_type
+        description: Options are 'new' or 'returning', indicating if a customer has ordered more than once or has only placed their first order to date.
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["new", "returning"]
+
+# Converted by `metricflow-serve convert-legacy-yaml` from this file's MetricFlow v1 YAML.
+knowledge:
+  datasets:
+    - name: legacy.customers
+      description: Customer overview data mart, offering key details for each unique customer. One row per customer.
+      source: ref('customers')
+      primary_key:
+        - customer_id
+      calculations:
+        - name: msr_count_lifetime_orders
+          expr: SUM(count_lifetime_orders)
+        - name: msr_lifetime_spend_pretax
+          expr: SUM(lifetime_spend_pretax)
+        - name: msr_customers
+          expr: COUNT(DISTINCT customer_id)
+        - name: msr_lifetime_spend
+          expr: SUM(lifetime_spend)
+      relationships:
+        - name: customer
+          target: customer
+          key:
+            - name: id
+              expr: customer_id
+  entities:
+    - name: legacy.customer
+      key:
+        - name: id
+      sources:
+        - dataset: customers
+          'on': customer_id = :id
+      attributes:
+        - name: customer_name
+          description: Customers' full name.
+          expr: customers.customer_name
+        - name: first_ordered_at
+          description: The timestamp when a customer placed their first order.
+          expr: customers.first_ordered_at
+        - name: last_ordered_at
+          description: The timestamp of a customer's most recent order.
+          expr: customers.last_ordered_at
+        - name: customer_type
+          description: Options are 'new' or 'returning', indicating if a customer has ordered more than once or has only placed their first order to date.
+          expr: customers.customer_type
+      description: The unique key of the orders mart.

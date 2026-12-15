@@ -1,0 +1,26 @@
+version: 2
+
+evals:
+  - name: revenue
+    description: Questions about revenue.
+    config:
+      trials: 3
+      min_pass_count: 2
+      tags: [finance]
+    cases:
+      - name: total_revenue
+        question: What is total revenue across all orders?
+        columns:
+          - name: revenue
+            description: Total revenue.
+            assertions:
+              - type: data_test
+                test: not_null
+        assertions:
+          - name: one_row
+            type: data_test
+            sql: select 1 from {{ this }} having count(*) <> 1
+          - name: sums_every_order
+            type: llm_judge
+            model: openai/gpt-5-mini
+            rubric: Sums the amount of every order in {{ ref('orders') }}.

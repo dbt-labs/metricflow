@@ -1,0 +1,59 @@
+version: 2
+
+evals:
+  - name: order_counts
+    description: Questions answered only with data tests.
+    cases:
+      - name: count_orders
+        question: How many orders are there?
+        columns:
+          - name: n
+            description: The number of orders.
+            assertions:
+              - type: data_test
+                test: not_null
+              # The project's own test, named by its package.
+              - type: data_test
+                test: eval_nodes.positive
+              # It returns a row that isn't a failure, by its `fail_calc`.
+              - type: data_test
+                test: at_least
+                arguments:
+                  min: 1
+        assertions:
+          - name: matches_orders
+            type: data_test
+            sql: |
+              select 1 from {{ this }}
+              where n <> (select count(*) from {{ ref('orders') }})
+          - name: one_row
+            type: data_test
+            sql: select 1 from {{ this }} having count(*) <> 1
+          - name: expected_count
+            type: data_test
+            sql: select 1 from {{ this }} where n <> {{ var('expected_orders') }}
+          - type: data_test
+            test: has_rows
+      - name: largest_order
+        question: What is the largest order amount?
+        columns:
+          - name: amount
+            assertions:
+              - type: data_test
+                test: eval_nodes.positive
+              - type: data_test
+                test: at_least
+                arguments:
+                  min: 100
+        assertions:
+          - name: is_250
+            type: data_test
+            sql: select amount from {{ this }} where amount <> {{ largest_amount() }}
+      # The agent's rows have `id`, not the column the case declares.
+      - name: order_ids
+        question: Which orders are there?
+        columns:
+          - name: order_id
+            assertions:
+              - type: data_test
+                test: unique

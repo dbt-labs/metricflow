@@ -1,0 +1,20 @@
+knowledge:
+  datasets:
+    - name: customers
+      label: Customers
+      description: One row per customer, read straight from staging.
+      source: ref('stg_customers')
+      primary_key: [customer_id]
+      relationships:
+        # Provides the `customer` role of the `sales` constellation.
+        - name: customer
+          label: Customer
+          description: The customer this row describes.
+          target: customer
+          key: [{ name: id, expr: customer_id }]
+          always_matches: true
+        - name: orders
+          label: Orders
+          description: The orders this customer has placed.
+          target: orders
+          key: [{ name: customer_id, expr: customer_id }]

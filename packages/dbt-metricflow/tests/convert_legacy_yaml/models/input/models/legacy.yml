@@ -1,0 +1,20 @@
+metrics:
+  # Not `window`, which dbt 1.12 rejects in its own check of the metric it parses.
+  - name: monthly_revenue
+    type: cumulative
+    input_metric: revenue
+    grain_to_date: month
+
+  - name: revenue_per_order
+    type: ratio
+    numerator: revenue
+    denominator: order_count
+
+  - name: revenue_growth
+    type: derived
+    expr: revenue - revenue_last_week
+    input_metrics:
+      - revenue
+      - name: revenue
+        alias: revenue_last_week
+        offset_window: 1 week

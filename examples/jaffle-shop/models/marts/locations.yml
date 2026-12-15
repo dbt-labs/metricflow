@@ -1,0 +1,30 @@
+knowledge:
+  datasets:
+    - name: locations
+      label: Locations
+      description: The jaffle shops. One row per location.
+      source: ref('stg_locations')
+      primary_key: [location_id]
+      relationships:
+        # Provides the `location` role of the `sales` constellation.
+        - name: location
+          label: Location
+          description: The location this row describes.
+          target: locations
+          key: [{ name: location_id, expr: location_id }]
+          always_matches: true
+        - name: opened_on
+          label: Opened On
+          description: The calendar day the location opened.
+          target: calendar
+          key: [{ name: day, expr: CAST(opened_date AS DATE) }]
+          always_matches: true
+      calculations:
+        - name: average_tax_rate
+          label: Average Tax Rate
+          description: Average tax rate across locations.
+          expr: AVG(tax_rate)
+        - name: location_count
+          label: Locations
+          description: Count of distinct locations.
+          expr: COUNT(DISTINCT location_id)

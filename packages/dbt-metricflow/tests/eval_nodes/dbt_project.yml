@@ -1,0 +1,13 @@
+name: 'eval_nodes'
+config-version: 2
+version: '0.1'
+profile: 'eval_nodes'
+model-paths: ["models"]
+macro-paths: ["macros"]
+
+vars:
+  expected_orders: 3
+
+flags:
+  beta_features:
+    evals: true

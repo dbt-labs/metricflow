@@ -1,0 +1,13 @@
+models:
+  - name: stg_tweets
+    description: Tweets about the shop, one row per tweet.
+    columns:
+      - name: tweet_id
+        description: The unique key for each tweet.
+        data_tests: [not_null, unique]
+      - name: customer_id
+        description: The customer who tweeted. Tweets don't say which order they're about.
+      - name: content
+        description: The text of the tweet.
+      - name: tweeted_at
+        description: When the tweet was posted.

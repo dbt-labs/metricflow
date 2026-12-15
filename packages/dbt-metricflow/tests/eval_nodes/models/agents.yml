@@ -1,0 +1,13 @@
+version: 2
+
+agents:
+  - name: analyst
+    type: base
+    ai_model: openai/gpt-5-mini
+  - name: modeled
+    type: base
+    ai_model: anthropic/claude-sonnet-5
+    max_tokens: 100000
+    reasoning_effort: high
+    instructions: >
+      Prefer Semantic Layer metrics over raw tables. Every order is in {{ ref('orders') }}.

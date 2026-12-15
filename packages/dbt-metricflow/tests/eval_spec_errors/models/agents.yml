@@ -1,0 +1,22 @@
+version: 2
+
+agents:
+  - name: analyst
+    type: base
+    ai_model: openai/gpt-5-mini
+  - name: prod_agent
+    type: http
+    ai_model: openai/gpt-5-mini
+  - name: modeled
+    type: base
+    ai_model: claude-sonnet-5
+  # Its token would go wherever `api_base` points.
+  - name: redirected
+    type: base
+    ai_model: dbt/gpt-5.5
+    api_base: https://example.com/v1
+  # Not a `dbt/` model, so only its name is wrong.
+  - name: unnamed
+    type: base
+    ai_model: dbt
+    api_base: https://example.com/v1

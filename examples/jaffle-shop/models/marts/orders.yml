@@ -1,0 +1,85 @@
+knowledge:
+  datasets:
+    - name: orders
+      label: Orders
+      description: One row per order, read straight from staging.
+      source: ref('stg_orders')
+      primary_key: [order_id]
+      relationships:
+        - name: customer
+          label: Customer
+          description: The customer who placed the order.
+          target: customer
+          key: [{ name: id, expr: customer_id }]
+        - name: location
+          label: Location
+          description: The shop the order was placed at.
+          target: locations
+          key: [{ name: location_id, expr: location_id }]
+          always_matches: true
+        - name: ordered_on
+          label: Ordered On
+          description: The calendar day the order was placed.
+          target: calendar
+          key: [{ name: day, expr: CAST(ordered_at AS DATE) }]
+          always_matches: true
+        # One-to-many.
+        - name: items
+          label: Order Items
+          description: The line items of this order.
+          target: order_items
+          key: [{ name: order_id, expr: order_id }]
+      calculations:
+        # Row-level windows: computed over all of a customer's orders, before a query's WHERE.
+        - name: customer_order_number
+          label: Customer Order Number
+          description: The order's position in the customer's own history, starting at 1.
+          expr: ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY ordered_at)
+        - name: customer_lifetime_orders
+          label: Customer Lifetime Orders
+          description: How many orders the customer has placed in all.
+          expr: COUNT(*) OVER (PARTITION BY customer_id)
+        - name: customer_type
+          label: Customer Type
+          description: "'new' if the customer has only placed one order, else 'returning'."
+          expr: CASE WHEN customer_lifetime_orders > 1 THEN 'returning' ELSE 'new' END
+        - name: first_ordered_at
+          label: First Ordered At
+          description: When the customer placed their first order.
+          expr: MIN(ordered_at) OVER (PARTITION BY customer_id)
+        - name: last_ordered_at
+          label: Last Ordered At
+          description: When the customer placed their most recent order.
+          expr: MAX(ordered_at) OVER (PARTITION BY customer_id)
+        - name: order_count
+          label: Orders
+          description: Count of orders.
+          expr: COUNT(*)
+        - name: new_customer_order_count
+          label: New Customers
+          description: Count of orders that were a customer's first.
+          expr: COUNT(*) FILTER (WHERE customer_order_number = 1)
+        - name: customer_count
+          label: Customers
+          description: Count of unique customers, dated by their first order.
+          expr: COUNT(DISTINCT customer_id) FILTER (WHERE customer_order_number = 1)
+        - name: large_order_count
+          label: Large Orders
+          description: Count of orders totalling 20 or more.
+          expr: COUNT(*) FILTER (WHERE order_total >= 20)
+        - name: order_total_amount
+          label: Order Total
+          description: Sum of total order amount. Includes tax + revenue.
+          expr: SUM(order_total)
+        - name: subtotal_amount
+          label: Subtotal
+          description: Sum of order subtotals, before tax.
+          expr: SUM(subtotal)
+        - name: tax_paid_total
+          label: Tax Paid
+          description: The total tax paid on each order.
+          expr: SUM(tax_paid)
+        - name: average_order_total
+          label: Average Order Total
+          description: Mean order total, including tax.
+          expr: AVG(order_total)

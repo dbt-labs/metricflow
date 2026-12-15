@@ -1,0 +1,34 @@
+<?xml version='1.0' encoding='utf-8' ?>
+
+<!-- The class names the connector in every workbook that uses it, so it never changes. -->
+<connector-plugin class='dbt_semantic_layer_v2' superclass='jdbc' plugin-version='0.0.1' name='dbt Semantic Layer v2' version='18.1' min-version-tableau='2020.4'>
+  <vendor-information>
+    <company name="dbt Labs"/>
+    <support-link url="https://github.com/dbt-labs/metricflow"/>
+    <!-- The server speaks Trino's client protocol, so Trino's JDBC driver connects to it. -->
+    <driver-download-link url="https://trino.io/docs/current/client/jdbc.html"/>
+  </vendor-information>
+  <connection-customization class="dbt_semantic_layer_v2" enabled="true" version="10.0">
+    <vendor name="vendor"/>
+    <driver name="driver"/>
+    <customizations>
+      <!-- The server only answers queries: it can't hold Tableau's temporary tables. -->
+      <customization name="CAP_CREATE_TEMP_TABLES" value="no"/>
+      <customization name="CAP_SELECT_INTO" value="no"/>
+      <customization name="CAP_SELECT_TOP_INTO" value="no"/>
+      <!-- What the server's SQL does where Tableau assumes otherwise, or assumes nothing. A setting
+           equal to Tableau's default isn't listed. -->
+      <customization name="CAP_QUERY_BOOLEXPR_TO_INTEXPR" value="no"/>
+      <customization name="CAP_QUERY_GROUP_BY_BOOL" value="yes"/>
+      <customization name="CAP_QUERY_GROUP_BY_DEGREE" value="yes"/>
+      <customization name="CAP_QUERY_SORT_BY" value="yes"/>
+      <customization name="CAP_QUERY_SUBQUERIES" value="yes"/>
+      <customization name="CAP_QUERY_TOP_N" value="yes"/>
+      <customization name="CAP_QUERY_WHERE_FALSE_METADATA" value="yes"/>
+    </customizations>
+  </connection-customization>
+  <connection-fields file="connectionFields.xml"/>
+  <connection-metadata file="connectionMetadata.xml"/>
+  <connection-resolver file="connectionResolver.tdr"/>
+  <dialect file="dialect.tdd"/>
+</connector-plugin>

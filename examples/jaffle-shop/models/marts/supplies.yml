@@ -1,0 +1,23 @@
+knowledge:
+  datasets:
+    - name: supplies
+      label: Supplies
+      description: What each product is made from. One row per supply and product combination.
+      source: ref('stg_supplies')
+      primary_key: [supply_uuid]
+      relationships:
+        - name: product
+          label: Product
+          description: The product this supply goes into.
+          target: products
+          key: [{ name: product_id, expr: product_id }]
+          always_matches: true
+      calculations:
+        - name: supply_cost_total
+          label: Supply Cost
+          description: Sum of supply cost.
+          expr: SUM(supply_cost)
+        - name: perishable_supply_cost
+          label: Perishable Supply Cost
+          description: Sum of supply cost for perishable supplies only.
+          expr: SUM(supply_cost) FILTER (WHERE is_perishable_supply)

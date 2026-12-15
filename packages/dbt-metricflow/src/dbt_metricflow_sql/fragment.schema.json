@@ -1,0 +1,1677 @@
+{
+  "$defs": {
+    "Assignment": {
+      "additionalProperties": false,
+      "description": "Defines how a dataset provides a role.\n\nThis is akin to \"dimension conforming\" in traditional dimensional\nmodeling, allowing cross-table analysis - queries reference roles, and the\nphysical location of roles are resolved per dataset.",
+      "properties": {
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "expr": {
+          "description": "A SQL expression, where columns resolve relative to the dataset.",
+          "type": "string"
+        },
+        "label": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "meta": {
+          "default": {},
+          "type": "object"
+        },
+        "name": {
+          "description": "The name of the role, unique among the fact's roles.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "expr"
+      ],
+      "title": "Assignment",
+      "type": "object"
+    },
+    "Attribute": {
+      "additionalProperties": false,
+      "description": "A property of an entity.",
+      "properties": {
+        "datatype": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optionally define the datatype. If left null, this will be inferred."
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "expr": {
+          "description": "SQL expression, where qualified columns reference fields from a source and unqualified columns reference other attributes.",
+          "type": "string"
+        },
+        "label": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "meta": {
+          "default": {},
+          "type": "object"
+        },
+        "name": {
+          "description": "The name, unique among its collection's.",
+          "type": "string"
+        },
+        "permissions": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/Permission"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Who can use it, checked in order: the first that lists any of a caller's groups applies. If left null, whoever can use what it reads can use it."
+        },
+        "policy": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The name of a policy whose permissions it has, instead of its own."
+        }
+      },
+      "required": [
+        "name",
+        "expr"
+      ],
+      "title": "Attribute",
+      "type": "object"
+    },
+    "Calculation": {
+      "additionalProperties": false,
+      "description": "A derived column on the dataset.\n\n`expr` is a SQL expression, where columns reference other columns,\ncalculations, or relationships.",
+      "properties": {
+        "datatype": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optionally define the datatype. If left null, this will be inferred."
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "expr": {
+          "description": "A SQL expression, relative to the dataset.",
+          "type": "string"
+        },
+        "label": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "meta": {
+          "default": {},
+          "type": "object"
+        },
+        "name": {
+          "description": "The name, unique among its collection's.",
+          "type": "string"
+        },
+        "permissions": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/Permission"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Who can use it, checked in order: the first that lists any of a caller's groups applies. If left null, whoever can use what it reads can use it."
+        },
+        "policy": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The name of a policy whose permissions it has, instead of its own."
+        }
+      },
+      "required": [
+        "name",
+        "expr"
+      ],
+      "title": "Calculation",
+      "type": "object"
+    },
+    "Column": {
+      "additionalProperties": false,
+      "description": "A concrete column in the underlying database.",
+      "properties": {
+        "datatype": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The column's data type."
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "label": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "meta": {
+          "default": {},
+          "type": "object"
+        },
+        "name": {
+          "description": "The name, unique among its collection's.",
+          "type": "string"
+        },
+        "permissions": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/Permission"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Who can use it, checked in order: the first that lists any of a caller's groups applies. If left null, whoever can use what it reads can use it."
+        },
+        "policy": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The name of a policy whose permissions it has, instead of its own."
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "Column",
+      "type": "object"
+    },
+    "Constellation": {
+      "additionalProperties": false,
+      "description": "A group of fact tables connected by conformed dimensions.\n\nConstellations capture higher-order business domains and enable\nmulti-fact queries. Constellations can include configuration from other\nconstellations.",
+      "properties": {
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "facts": {
+          "default": [],
+          "description": "The datasets of the constellation, and the roles they provide.",
+          "items": {
+            "$ref": "#/$defs/Fact"
+          },
+          "type": "array"
+        },
+        "imports": {
+          "default": [],
+          "description": "Other constellations to import fields from.",
+          "items": {
+            "$ref": "#/$defs/Import"
+          },
+          "type": "array"
+        },
+        "label": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "meta": {
+          "default": {},
+          "type": "object"
+        },
+        "metrics": {
+          "default": [],
+          "description": "Metrics of the constellation.",
+          "items": {
+            "$ref": "#/$defs/Metric"
+          },
+          "type": "array"
+        },
+        "name": {
+          "description": "The name, unique among its collection's.",
+          "type": "string"
+        },
+        "permissions": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/Permission"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Who can use it, checked in order: the first that lists any of a caller's groups applies. If left null, whoever can use what it reads can use it."
+        },
+        "policy": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The name of a policy whose permissions it has, instead of its own."
+        },
+        "roles": {
+          "default": [],
+          "description": "Roles of the constellation.",
+          "items": {
+            "$ref": "#/$defs/Role"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "Constellation",
+      "type": "object"
+    },
+    "Dataset": {
+      "additionalProperties": false,
+      "description": "Physical dataset - serves as the input to the semantic layer graph",
+      "properties": {
+        "calculations": {
+          "default": [],
+          "description": "Derived columns.",
+          "items": {
+            "$ref": "#/$defs/Calculation"
+          },
+          "type": "array"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "key": {
+          "default": [],
+          "description": "Deprecated: use `primary_key`.",
+          "items": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "$ref": "#/$defs/KeyCondition"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        "label": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "meta": {
+          "default": {},
+          "type": "object"
+        },
+        "name": {
+          "description": "The name, unique among its collection's.",
+          "type": "string"
+        },
+        "parameters": {
+          "default": [],
+          "description": "Values a query passes, read by calculations as `:name` and by a `sql` source's template.",
+          "items": {
+            "$ref": "#/$defs/Parameter"
+          },
+          "type": "array"
+        },
+        "permissions": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/Permission"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Who can use it, checked in order: the first that lists any of a caller's groups applies. If left null, whoever can use what it reads can use it."
+        },
+        "policy": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The name of a policy whose permissions it has, instead of its own."
+        },
+        "primary_key": {
+          "default": [],
+          "description": "What identifies a row: names of fields, whose values identify rows, and conditions, e.g. `[user_id, {on: ':as_of >= valid_from AND :as_of < valid_to'}]`. Relationships binding all of it are many-to-one. Requires `source`.",
+          "items": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "$ref": "#/$defs/KeyCondition"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        "relationships": {
+          "default": [],
+          "description": "References to entities and datasets.",
+          "items": {
+            "$ref": "#/$defs/Relationship"
+          },
+          "type": "array"
+        },
+        "source": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/DatasetSource"
+            }
+          ],
+          "default": null,
+          "description": "Source of this dataset (a physical table or a query). Omit it to add calculations and relationships to a dataset whose source another fragment of the bundle defines."
+        },
+        "unique_keys": {
+          "default": [],
+          "description": "Other keys that identify a row, each written like `primary_key`, e.g. `[[email], [{on: 'lower(:lookup) = lower(name)'}]]`. No two keys may have the same fields and placeholders. Requires `source`.",
+          "items": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "$ref": "#/$defs/KeyCondition"
+                }
+              ]
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "Dataset",
+      "type": "object"
+    },
+    "DatasetSource": {
+      "additionalProperties": false,
+      "description": "A physical table, or a query.",
+      "properties": {
+        "columns": {
+          "default": [],
+          "description": "Columns of the table or query's rows.",
+          "items": {
+            "$ref": "#/$defs/Column"
+          },
+          "type": "array"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "label": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "location": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The fully-qualified physical table this dataset reads from."
+        },
+        "meta": {
+          "default": {},
+          "type": "object"
+        },
+        "sql": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "A query whose rows this dataset reads, e.g. a filtered table. A Jinja template over the dataset's parameters."
+        },
+        "type": {
+          "default": "table",
+          "description": "`table` reads `location`; `sql` reads the rows `sql` returns.",
+          "enum": [
+            "sql",
+            "table"
+          ]
+        }
+      },
+      "required": [],
+      "title": "DatasetSource",
+      "type": "object"
+    },
+    "DocumentIndex": {
+      "additionalProperties": false,
+      "description": "Makes a dataset's rows searchable as documents, e.g. pages, tickets or call transcripts.\n\nEach row is a document, whose `id`, `title`, `content` and `url` are fields of the dataset,\ne.g. `{type: document_index, source: notion_page, title: page_title, content: content, url:\npage_url}`. A dataset has at most one document index.",
+      "properties": {
+        "content": {
+          "description": "The field holding each document's text.",
+          "type": "string"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The field identifying each document. Defaults to the dataset's `primary_key`, which must then be a single field."
+        },
+        "label": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "meta": {
+          "default": {},
+          "type": "object"
+        },
+        "source": {
+          "description": "The dataset whose rows are the documents, by name, as a relationship's `target` names one. It can be declared in this bundle or published by another bundle in the same environment.",
+          "type": "string"
+        },
+        "title": {
+          "description": "The field holding each document's title.",
+          "type": "string"
+        },
+        "type": {
+          "enum": [
+            "document_index"
+          ]
+        },
+        "url": {
+          "description": "The field holding a link to each document.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "source",
+        "title",
+        "content",
+        "url"
+      ],
+      "title": "DocumentIndex",
+      "type": "object"
+    },
+    "Entity": {
+      "additionalProperties": false,
+      "description": "An identifiable, referencable business object.\n\nEntities are like virtual datasets, composed from many datasets.\nAttributes act like an entity's columns.",
+      "properties": {
+        "attributes": {
+          "default": [],
+          "description": "Properties of the entity. With one source, a string reads fields of its dataset, each as `<dataset>.<field>`: `*` for each of its columns and calculations, a field's name, or `!name` to leave a field out of `*`, e.g. `['*', '!ssn']`. An entity with permissions of its own can't have `*`.",
+          "items": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "$ref": "#/$defs/Attribute"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "key": {
+          "default": [],
+          "description": "The interface that sources must implement and dataset relationships reference.",
+          "items": {
+            "$ref": "#/$defs/EntityKeyColumn"
+          },
+          "type": "array"
+        },
+        "label": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "meta": {
+          "default": {},
+          "type": "object"
+        },
+        "name": {
+          "description": "The name, unique among its collection's.",
+          "type": "string"
+        },
+        "permissions": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/Permission"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Who can use it, checked in order: the first that lists any of a caller's groups applies. If left null, whoever can use what it reads can use it."
+        },
+        "policy": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The name of a policy whose permissions it has, instead of its own."
+        },
+        "primary_source": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The dataset of a source that lists every key, so `SELECT ... FROM <entity>` reads only its keys. If left null, it reads every source's."
+        },
+        "sources": {
+          "default": [],
+          "description": "Datasets implementing the entity's key.",
+          "items": {
+            "$ref": "#/$defs/Source"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "Entity",
+      "type": "object"
+    },
+    "EntityKeyColumn": {
+      "additionalProperties": false,
+      "description": "Specification for an individual entity key column.",
+      "properties": {
+        "datatype": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The key column's data type."
+        },
+        "meta": {
+          "default": {},
+          "type": "object"
+        },
+        "name": {
+          "description": "The name, unique among its collection's.",
+          "type": "string"
+        },
+        "optional": {
+          "default": false,
+          "description": "Whether dataset relationships may omit referencing this key column.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "EntityKeyColumn",
+      "type": "object"
+    },
+    "Fact": {
+      "additionalProperties": false,
+      "description": "A dataset of the constellation, and the roles it provides.",
+      "properties": {
+        "alias": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The name metrics read the dataset by, e.g. `AGG(visits.count)`, unique among the constellation's facts. Defaults to the dataset's name."
+        },
+        "dataset": {
+          "description": "The name of the dataset.",
+          "type": "string"
+        },
+        "meta": {
+          "default": {},
+          "type": "object"
+        },
+        "roles": {
+          "default": [],
+          "description": "How the dataset provides each role. A name, e.g. `status`, assigns the dataset's field of that name to the role of that name, which the constellation declares if no fragment does.",
+          "items": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "$ref": "#/$defs/Assignment"
+              }
+            ]
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "dataset"
+      ],
+      "title": "Fact",
+      "type": "object"
+    },
+    "Fragment": {
+      "additionalProperties": false,
+      "description": "A piece of a bundle's semantic graph: the fragments of a bundle are merged into it.\n\nDatasets, entities and constellations are named like a warehouse's tables: `sales.orders` is\n`orders` in the `sales` namespace, and a name without a namespace is in `public`. A reference\nwithout a namespace, e.g. a relationship's `entity: customer`, is in the namespace of the\nobject that declares it. A dataset and a constellation can't share a name.",
+      "properties": {
+        "bundle": {
+          "description": "The name of the bundle this fragment is part of, e.g. a dbt project's name. Every fragment in a bundle has the same one: it identifies the bundle when it's published. It's a segment of the bundle's URL, so it can't contain a `/`.",
+          "minLength": 1,
+          "pattern": "^[^/]+$",
+          "type": "string"
+        },
+        "constellations": {
+          "default": [],
+          "description": "Constellations.",
+          "items": {
+            "$ref": "#/$defs/Constellation"
+          },
+          "type": "array"
+        },
+        "datasets": {
+          "default": [],
+          "description": "Datasets.",
+          "items": {
+            "$ref": "#/$defs/Dataset"
+          },
+          "type": "array"
+        },
+        "dialect": {
+          "description": "The default SQL dialect used to parse expressions and datatypes.",
+          "type": "string"
+        },
+        "entities": {
+          "default": [],
+          "description": "Entities.",
+          "items": {
+            "$ref": "#/$defs/Entity"
+          },
+          "type": "array"
+        },
+        "generation_meta": {
+          "$ref": "#/$defs/FragmentMetadata",
+          "description": "Header describing the production of this fragment."
+        },
+        "indexes": {
+          "default": [],
+          "description": "Indexes built from datasets for document search.",
+          "items": {
+            "$ref": "#/$defs/DocumentIndex"
+          },
+          "type": "array"
+        },
+        "meta": {
+          "default": {},
+          "type": "object"
+        },
+        "pages": {
+          "default": [],
+          "description": "Wiki pages.",
+          "items": {
+            "$ref": "#/$defs/Page"
+          },
+          "type": "array"
+        },
+        "policies": {
+          "default": [],
+          "description": "Permissions reused by name, by any fragment of the bundle.",
+          "items": {
+            "$ref": "#/$defs/Policy"
+          },
+          "type": "array"
+        },
+        "schema_version": {
+          "enum": [
+            "v1"
+          ]
+        }
+      },
+      "required": [
+        "schema_version",
+        "bundle",
+        "dialect"
+      ],
+      "title": "Fragment",
+      "type": "object"
+    },
+    "FragmentMetadata": {
+      "additionalProperties": false,
+      "description": "Header describing the production of this fragment.",
+      "properties": {
+        "env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Environment"
+        },
+        "generated_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "When the fragment was generated."
+        },
+        "generator_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The name of the tool that generated this fragment."
+        },
+        "generator_version": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The version of the tool that generated this fragment."
+        },
+        "invocation_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The invocation that generated this fragment, if applicable."
+        },
+        "meta": {
+          "default": {},
+          "type": "object"
+        }
+      },
+      "required": [],
+      "title": "FragmentMetadata",
+      "type": "object"
+    },
+    "Import": {
+      "additionalProperties": false,
+      "description": "Specification for how one constellation imports another.",
+      "properties": {
+        "constellation": {
+          "description": "The name of the constellation to import from.",
+          "type": "string"
+        },
+        "fields": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            }
+          ],
+          "description": "Which fields to import: `*`, a field name, `!name` to exclude a field, or a list of these, e.g. `['*', '!refunds']`."
+        },
+        "meta": {
+          "default": {},
+          "type": "object"
+        }
+      },
+      "required": [
+        "constellation",
+        "fields"
+      ],
+      "title": "Import",
+      "type": "object"
+    },
+    "KeyCondition": {
+      "additionalProperties": false,
+      "description": "A key part that identifies rows by a condition rather than a field's value.\n\nFor example, `:as_of >= valid_from AND :as_of < valid_to` for versions valid\nover a period.",
+      "properties": {
+        "meta": {
+          "default": {},
+          "type": "object"
+        },
+        "on": {
+          "description": "A SQL condition, where columns are relative to the dataset and values a relationship binds are `:`-prefixed placeholders, which can't be named like the dataset's fields, and each belong to one condition. A condition has at least one.",
+          "type": "string"
+        },
+        "params": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/KeyParameter"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The condition's placeholders. If left null, they are inferred from `on`, and they must be exactly its placeholders otherwise."
+        }
+      },
+      "required": [
+        "on"
+      ],
+      "title": "KeyCondition",
+      "type": "object"
+    },
+    "KeyParameter": {
+      "additionalProperties": false,
+      "description": "A placeholder of a key condition, e.g. `:as_of`.",
+      "properties": {
+        "datatype": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The parameter's data type."
+        },
+        "meta": {
+          "default": {},
+          "type": "object"
+        },
+        "name": {
+          "description": "The name, unique among its collection's.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "KeyParameter",
+      "type": "object"
+    },
+    "Metric": {
+      "additionalProperties": false,
+      "description": "An aggregatable measurement.\n\nMetrics are typically quantitative, but they can be any aggregatable\nvalue. Metrics can span multiple datasets.",
+      "properties": {
+        "datatype": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optionally define the datatype. If left null, this will be inferred."
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "expr": {
+          "description": "A SQL expression, where qualified columns reference fields of the constellation's facts, by alias, e.g. `orders.revenue`, and unqualified columns reference other metrics or roles.",
+          "type": "string"
+        },
+        "label": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "meta": {
+          "default": {},
+          "type": "object"
+        },
+        "name": {
+          "description": "The name, unique among its collection's.",
+          "type": "string"
+        },
+        "permissions": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/Permission"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Who can use it, checked in order: the first that lists any of a caller's groups applies. If left null, whoever can use what it reads can use it."
+        },
+        "policy": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The name of a policy whose permissions it has, instead of its own."
+        }
+      },
+      "required": [
+        "name",
+        "expr"
+      ],
+      "title": "Metric",
+      "type": "object"
+    },
+    "Page": {
+      "additionalProperties": false,
+      "description": "A markdown wiki page, or with a glob `path`, one for each markdown file it matches.\n\n    Links to other objects are markdown links with a reference as the URL, e.g.\n    `[revenue](metric:sales:revenue)` or `[onboarding](page:guides/onboarding)`. A relative link\n    to another page's markdown file, e.g. `[onboarding](guides/onboarding.md)`, becomes a\n    reference to that page.\n\n    A markdown file may start with YAML frontmatter setting the page's `name`, `label`,\n    `description` and `meta`, e.g. `---\nlabel: Onboarding\n---`.",
+      "properties": {
+        "content": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The page's markdown, inline. Exclusive with `path`."
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "label": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "meta": {
+          "default": {},
+          "type": "object"
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The name, unique among its collection's. Required with `content`. With a file `path`, it defaults to its frontmatter's, else the file's name without `.md`, e.g. `onboarding` for `wiki/onboarding.md`."
+        },
+        "path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Path to a markdown file holding the page's content, relative to this fragment file within its bundle. Or a glob, as dbt's `path:` selector: a page for each `.md` file it matches, or that's under a directory it matches, e.g. `wiki` or `wiki/**/*.md`. Each is named by its path within the glob's directory, its leading names without wildcards, without `.md`, e.g. `guides/onboarding` for `wiki/guides/onboarding.md`, unless its frontmatter names it; then the page sets no `name`, `label` or `description`. Exclusive with `content`."
+        }
+      },
+      "required": [],
+      "title": "Page",
+      "type": "object"
+    },
+    "Parameter": {
+      "additionalProperties": false,
+      "description": "A value a query passes on its root table function, e.g. `ds(min_quantity => 90)`.",
+      "properties": {
+        "datatype": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The parameter's data type."
+        },
+        "default": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "A constant used when a query passes nothing; NULL when absent."
+        },
+        "meta": {
+          "default": {},
+          "type": "object"
+        },
+        "name": {
+          "description": "The name, unique among its collection's.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "Parameter",
+      "type": "object"
+    },
+    "Permission": {
+      "additionalProperties": false,
+      "description": "Who can use an object or field, and for them, what's filtered or masked.",
+      "properties": {
+        "groups": {
+          "description": "dbt platform groups that can use it, or `*` for everyone.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "having": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "A SQL condition over aggregates that the groups' aggregated results must pass. Only for datasets, entities and constellations."
+        },
+        "mask": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "A SQL expression the groups see instead of a field's value, reading the field for its own value. Not for relationships."
+        },
+        "meta": {
+          "default": {},
+          "type": "object"
+        },
+        "where": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "A SQL condition the rows the groups see must pass. Only for datasets, entities and constellations."
+        }
+      },
+      "required": [
+        "groups"
+      ],
+      "title": "Permission",
+      "type": "object"
+    },
+    "Policy": {
+      "additionalProperties": false,
+      "description": "Permissions that objects and fields reuse by name.",
+      "properties": {
+        "meta": {
+          "default": {},
+          "type": "object"
+        },
+        "name": {
+          "description": "The name, unique within the bundle.",
+          "type": "string"
+        },
+        "permissions": {
+          "description": "The permissions.",
+          "items": {
+            "$ref": "#/$defs/Permission"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "permissions"
+      ],
+      "title": "Policy",
+      "type": "object"
+    },
+    "Relationship": {
+      "additionalProperties": false,
+      "description": "A relationship to an entity, a dataset or a constellation, its target.\n\nA key binding all of an entity's or a dataset's key is many-to-one, and any other is\none-to-many. A constellation's key binds its roles, and is always one-to-many: the rows whose\nroles match.",
+      "properties": {
+        "always_matches": {
+          "default": false,
+          "description": "Whether every non-NULL key has a matching row in the target, like a foreign key. Target fields bound by equality can then be read without a join. Many-to-one only.",
+          "type": "boolean"
+        },
+        "cardinality": {
+          "anyOf": [
+            {
+              "enum": [
+                "many_to_one",
+                "one_to_many"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optionally declare the cardinality. If left null, this will be inferred from the key, and it must agree with it otherwise."
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "key": {
+          "default": [],
+          "description": "Expressions on this dataset for the target's fields.",
+          "items": {
+            "$ref": "#/$defs/RelationshipKeyColumn"
+          },
+          "type": "array"
+        },
+        "label": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "meta": {
+          "default": {},
+          "type": "object"
+        },
+        "name": {
+          "description": "The name, unique among its collection's.",
+          "type": "string"
+        },
+        "permissions": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/Permission"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Who can use it, checked in order: the first that lists any of a caller's groups applies. If left null, whoever can use what it reads can use it."
+        },
+        "policy": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The name of a policy whose permissions it has, instead of its own."
+        },
+        "target": {
+          "description": "The name of the related entity, dataset or constellation, looked up in that order.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "target"
+      ],
+      "title": "Relationship",
+      "type": "object"
+    },
+    "RelationshipKeyColumn": {
+      "additionalProperties": false,
+      "description": "How a relationship binds one of its target's fields.",
+      "properties": {
+        "expr": {
+          "description": "A SQL expression, relative to the dataset. `:name` passes on a key the dataset itself was joined by, e.g. `:as_of`.",
+          "type": "string"
+        },
+        "meta": {
+          "default": {},
+          "type": "object"
+        },
+        "name": {
+          "description": "A key column of the target entity, a key part or field of the target dataset, or a role of the target constellation, unique among the key's.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "expr"
+      ],
+      "title": "RelationshipKeyColumn",
+      "type": "object"
+    },
+    "Role": {
+      "additionalProperties": false,
+      "description": "A qualitative property that describes metrics - metrics can be sliced\nand diced by roles.\n\nEach dataset contributing to a constellation can assign fields to a role.",
+      "properties": {
+        "datatype": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "A physical data type, or `REF(<name>)` for a reference to an entity or dataset, in which case datasets must implement the role with a relationship."
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "label": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "meta": {
+          "default": {},
+          "type": "object"
+        },
+        "name": {
+          "description": "The name, unique among its collection's.",
+          "type": "string"
+        },
+        "permissions": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/Permission"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Who can use it, checked in order: the first that lists any of a caller's groups applies. If left null, whoever can use what it reads can use it."
+        },
+        "policy": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The name of a policy whose permissions it has, instead of its own."
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "Role",
+      "type": "object"
+    },
+    "Source": {
+      "additionalProperties": false,
+      "description": "A dataset sourcing the entity.\n\nEntities have attributes that are sourced from many datasets - a source\ndefines such a dataset.",
+      "properties": {
+        "dataset": {
+          "description": "The name of the dataset, unique among the entity's sources.",
+          "type": "string"
+        },
+        "meta": {
+          "default": {},
+          "type": "object"
+        },
+        "on": {
+          "description": "A SQL expression that defines how the dataset implements the entity's key. Used as the ON clause of JOIN expressions: columns are relative to the dataset, and entity key values from the other side of the join are referencable with `:`-prefixed variables.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "dataset",
+        "on"
+      ],
+      "title": "Source",
+      "type": "object"
+    }
+  },
+  "$ref": "#/$defs/Fragment"
+}
