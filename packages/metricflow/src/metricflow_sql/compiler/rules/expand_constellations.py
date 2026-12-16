@@ -37,6 +37,7 @@ from metricflow_sql.registry.registry import (
     ConstellationProxy,
     Registry,
 )
+from metricflow_sql.server.errors import UserError
 from metricflow_sql.utils.sql import (
     TO_ONE,
     column_path,
@@ -53,6 +54,11 @@ from metricflow_sql.utils.sql import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class MissingRole(UserError, ValueError):
+    """A query reads a role from a fact that doesn't provide it, so it can't be compiled."""
+
 
 # Query clauses that can't be compiled on constellations yet. HAVING, QUALIFY, DISTINCT,
 # ORDER BY, LIMIT and OFFSET never get here, since isolate_fragments moves them to an outer
@@ -1017,6 +1023,7 @@ class ExpandConstellationsRule:
         if dims is None:
             dims = {name: expr for expr, name in ctx.keys.items()}
         dataset = self._dataset(fact, ctx)
+        required = {name for group in sets for name in group} if sets is not None else dims.keys()
         translated = {
             name: (
                 self._per_column(expr, fact, ctx)
@@ -1024,6 +1031,7 @@ class ExpandConstellationsRule:
                 else self._translate(expr, fact, ctx)
             )
             for name, expr in dims.items()
+            if name in required
         }
         # Constant keys like `'store'` don't need grouping, and some engines reject or
         # misread `GROUP BY <literal>`.
@@ -1083,8 +1091,8 @@ class ExpandConstellationsRule:
         def grouped(grouping_sets: list[tuple[str, ...]]) -> exp.Select:
             present = {name for grouping_set in grouping_sets for name in grouping_set}
             projections = [
-                exp.alias_(expr if name in present else exp.Null(), name)
-                for name, expr in translated.items()
+                exp.alias_(translated[name] if name in present else exp.Null(), name)
+                for name in dims
             ]
             projections += leaves()
             projections += [
@@ -1105,10 +1113,9 @@ class ExpandConstellationsRule:
             return query(projections, group)
 
         if sets is not None:
-            present = {name for grouping_set in sets for name in grouping_set}
             if any(
                 name not in groupable and any(name not in grouping_set for grouping_set in sets)
-                for name in present
+                for name in required
             ):
                 return exp.union(
                     *(grouped([grouping_set]) for grouping_set in sets), distinct=False, copy=False
@@ -1163,10 +1170,12 @@ class ExpandConstellationsRule:
             else None
         )
         if not isinstance(relationship, Relationship):
-            name = f"{self._sql(ctx, ctx.constellation.name)}.{self._sql(ctx, parts[0])}"
-            self._fail(
-                ctx,
-                f"Fact {self._sql(ctx, fact)} does not provide role {name} as a relationship",
+            role = self._sql(ctx, parts[0])
+            name = f"{self._sql(ctx, ctx.constellation.name)}.{role}"
+            raise MissingRole(
+                f"Fact {self._sql(ctx, fact)} does not provide role {name} as a relationship, "
+                f"so its metrics can't be computed PER {role}. Leave {role} out of the PER, or "
+                f"query only metrics whose facts relate to it"
             )
         if len(relationship.key) != 1:
             self._fail(ctx, "PER by a role with a composite key is not supported yet", expr)
@@ -1202,8 +1211,7 @@ class ExpandConstellationsRule:
                 # provide. A permission's condition is never read against one.
                 if ctx.stack and not node.meta.get(TRUSTED):
                     return _replace(node, self._missing_role(role, path, ctx))
-                name = f"{self._sql(ctx, ctx.constellation.name)}.{self._sql(ctx, role)}"
-                self._fail(ctx, f"Fact {self._sql(ctx, fact)} does not provide role {name}")
+                raise MissingRole(self._missing_role_message(node, role, fact, ctx))
             # The branch reads the dataset by its own name, not the fact's.
             dataset = self._dataset(fact, ctx).this
             assigned = (
@@ -1248,6 +1256,25 @@ class ExpandConstellationsRule:
             return translated
 
         return expr.transform(carry)
+
+    def _missing_role_message(
+        self, node: exp.Expr, role: exp.Identifier, fact: exp.Table, ctx: ConstellationContext
+    ) -> str:
+        name = self._sql(ctx, role)
+        missing = (
+            f"Fact {self._sql(ctx, fact)} does not provide role "
+            f"{self._sql(ctx, ctx.constellation.name)}.{name}"
+        )
+        # The caller can't change a permission, only the constellation's owner can.
+        if node.meta.get(TRUSTED):
+            return (
+                f"{missing}, which a permission's condition reads, so the fact's rows can't be "
+                f"checked against it. Ask the constellation's owner to assign {name} on the fact"
+            )
+        return (
+            f"{missing}, so its metrics can't be grouped or filtered by {name}. Leave {name} "
+            f"out of the query, or query only metrics whose facts provide it"
+        )
 
     def _missing_role(
         self, role: exp.Identifier, path: list[exp.Identifier], ctx: ConstellationContext
