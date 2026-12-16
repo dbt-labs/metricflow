@@ -218,6 +218,10 @@ class Compiler:
             if catalog is None
             else exp.to_identifier(catalog).sql(dialect=input_dialect)
         )
+        ignores_case = (
+            Dialect.get_or_raise(input_dialect).normalization_strategy
+            is NormalizationStrategy.CASE_INSENSITIVE
+        )
         if self.normalization_strategy is not None:
             input_dialect = normalizing_dialect(input_dialect, self.normalization_strategy)
 
@@ -271,6 +275,7 @@ class Compiler:
                 default_catalog,
                 read_only=read_only,
                 system_functions=system_functions or {},
+                ignores_case=ignores_case,
             )
             if guard is not None:
                 guard.check_query(expression)
@@ -428,6 +433,7 @@ class Compiler:
         *,
         read_only: bool,
         system_functions: Mapping[type[exp.Func], exp.Expr],
+        ignores_case: bool,
     ) -> tuple[Cluster, DialectType]:
         """Prepare the query and choose the case rules for its tables and columns."""
         replaced: list[exp.Func] = []
@@ -435,7 +441,10 @@ class Compiler:
         qualified_tables: list[exp.Table] = []
         metadata_strategy = NormalizationStrategy.CASE_INSENSITIVE
         check_metadata = Dialect.get_or_raise(dialect).normalization_strategy != metadata_strategy
+        own = {name.lower(): name for name in self.cluster.catalogs} if ignores_case else {}
         for node in expression.walk():
+            if isinstance(node, exp.Table) and (name := own.get(node.catalog.lower())):
+                node.set("catalog", exp.to_identifier(name))
             match node:
                 case exp.Anonymous(parent=exp.Table() as table) if (
                     table.this is node and self._is_dataset(table, dialect, db, catalog)
