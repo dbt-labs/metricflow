@@ -260,6 +260,8 @@ class _Converter:
     """The relationship path from the base view to each view in the explore."""
     dropped: dict[str, str] = field(init=False)
     """Why each skipped join is skipped: its relationship, or a skipped join it hangs off."""
+    join_order: dict[str, int] = field(init=False)
+    """The explore's declaration order, used when sibling joins choose their host."""
     definitions: dict[tuple[str, str], tuple[str, dict[str, Any]]] = field(init=False)
     """Each view's fields by name, except its dimension groups: Looker names a group's fields by its
     timeframes, e.g. `created_date`, so a dimension can share the group's name."""
@@ -280,41 +282,79 @@ class _Converter:
     def __post_init__(self) -> None:
         self.base = self.explore.get("view_name", self.explore["name"])
         self.parents, self.paths, self.dropped = {}, {self.base: []}, {}
-        for join in self.explore.get("joins", []):
-            view = join["name"]
-            if _relationship(join) not in _RELATIONSHIPS:
-                self.dropped[view] = f"{_relationship(join)} join"
-                continue
-            # The compiler keeps a one-to-many join from double counting by telling the joined
-            # rows apart by their key.
-            if _relationship(join) == "one_to_many" and not self.primary_key(view):
-                self.dropped[view] = "one_to_many join without a primary key"
-                continue
-            # A relationship binds the parent's values, not a parameter, which would drop the term.
-            if _PARAMETER.search(join["sql_on"]):
-                self.dropped[view] = _PARAMETER_JOIN
-                continue
-            parents = {match[1] for match in _REF.finditer(join["sql_on"])} - {view}
-            # A relationship hangs off one view, so a key read from several, e.g.
-            # `coalesce(${a.account_id}, ${b.account_id}) = ${accounts.id}`, has no relationship.
-            if len(parents) == 2 and (host := self.sibling(join, parents)):
-                parents = {host}
-            if len(parents) != 1:
-                self.dropped[view] = "join on several views"
-                continue
-            (parent,) = parents
-            if parent in self.dropped:
-                self.dropped[view] = "joined through a skipped join"
-                continue
-            # Looker counts each row of both views once, by their primary keys, as the compiler
-            # does by their keys.
-            if _relationship(join) == "many_to_many" and not (
-                self.primary_key(view) and self.primary_key(parent)
-            ):
-                self.dropped[view] = "many_to_many join without primary keys"
-                continue
-            self.parents[view] = parent
-            self.paths[view] = [*self.paths[parent], view]
+        joins = self.explore.get("joins", [])
+        self.join_order = {join["name"]: index for index, join in enumerate(joins)}
+        pending = list(joins)
+        while pending:
+            deferred = []
+            for index, join in enumerate(pending):
+                view = join["name"]
+                if _relationship(join) not in _RELATIONSHIPS:
+                    self.dropped[view] = f"{_relationship(join)} join"
+                    continue
+                # The compiler keeps a one-to-many join from double counting by telling the joined
+                # rows apart by their key.
+                if _relationship(join) == "one_to_many" and not self.primary_key(view):
+                    self.dropped[view] = "one_to_many join without a primary key"
+                    continue
+                # A relationship binds the parent's values, not a parameter, which would drop the term.
+                if _PARAMETER.search(join["sql_on"]):
+                    self.dropped[view] = _PARAMETER_JOIN
+                    continue
+                parents = {match[1] for match in _REF.finditer(join["sql_on"])} - {view}
+                # A relationship hangs off one view, so a key read from several, e.g.
+                # `coalesce(${a.account_id}, ${b.account_id}) = ${accounts.id}`, has no relationship.
+                if len(parents) == 2 and parents <= self.join_order.keys():
+                    # Sibling handling needs both paths. A skipped sibling can't host the join.
+                    if not (parents & self.dropped.keys()) and not parents <= self.paths.keys():
+                        deferred.append(join)
+                        continue
+                    if host := self.sibling(join, parents):
+                        parents = {host}
+                if len(parents) != 1:
+                    self.dropped[view] = "join on several views"
+                    continue
+                (parent,) = parents
+                if parent in self.dropped:
+                    self.dropped[view] = "joined through a skipped join"
+                    continue
+                if parent not in self.paths:
+                    deferred.append(join)
+                    continue
+                # Looker counts each row of both views once, by their primary keys, as the compiler
+                # does by their keys.
+                if _relationship(join) == "many_to_many" and not (
+                    self.primary_key(view) and self.primary_key(parent)
+                ):
+                    self.dropped[view] = "many_to_many join without primary keys"
+                    continue
+                self.parents[view] = parent
+                self.paths[view] = [*self.paths[parent], view]
+                if deferred:
+                    # A newly resolved parent can unblock an earlier child before a later join
+                    # tries to reparent it as a sibling.
+                    deferred.extend(pending[index + 1 :])
+                    break
+            if len(deferred) == len(pending):
+                unresolved = []
+                for join in sorted(deferred, key=lambda join: join["name"]):
+                    parents = sorted(
+                        {match[1] for match in _REF.finditer(join["sql_on"])} - {join["name"]}
+                    )
+                    unresolved.append(f"{join['name']} (parent(s): {', '.join(parents)})")
+                raise ValueError(
+                    f"Explore '{self.explore['name']}' has unresolved joins: {'; '.join(unresolved)}"
+                )
+            pending = deferred
+        # Resolve dependencies first, but keep later iteration and output in LookML's order.
+        self.paths = {
+            self.base: [],
+            **{
+                join["name"]: self.paths[join["name"]]
+                for join in joins
+                if join["name"] in self.paths
+            },
+        }
         self.definitions, self.groups = {}, {}
         for view in self.paths:
             for kind, definition in self.fields(view):
@@ -355,7 +395,7 @@ class _Converter:
         """
         if self.base in parents or not parents <= self.paths.keys():
             return None
-        host, sibling = sorted(parents, key=list(self.paths).index)
+        host, sibling = sorted(parents, key=self.join_order.__getitem__)
         dimensions = {d["name"]: d.get("sql") for d in self.views[sibling].get("dimensions", [])}
         for match in _REF.finditer(join["sql_on"]):
             target, name = _target(join["name"], match)

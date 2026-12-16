@@ -2362,6 +2362,163 @@ def test_join_on_two_sibling_views_reads_one_through_the_other(tmp_path: Path) -
     ) == [("free", 1), ("pro", 2), (None, 0)]
 
 
+def test_join_order_preserves_sibling_relationships_and_diagnostics(tmp_path: Path) -> None:
+    (tmp_path / "shop.view.lkml").write_text(
+        """
+        view: orders {
+          sql_table_name: shop.orders ;;
+          dimension: id { primary_key: yes sql: ${TABLE}.id ;; }
+        }
+        view: accounts {
+          sql_table_name: shop.accounts ;;
+          dimension: id { primary_key: yes sql: ${TABLE}.id ;; }
+          dimension: order_id { sql: ${TABLE}.order_id ;; }
+        }
+        view: owners {
+          sql_table_name: shop.owners ;;
+          dimension: id { primary_key: yes sql: ${TABLE}.id ;; }
+          dimension: order_id { sql: ${TABLE}.order_id ;; }
+          dimension: region_id { sql: ${TABLE}.region_id ;; }
+        }
+        view: regions {
+          sql_table_name: shop.regions ;;
+          dimension: id { primary_key: yes sql: ${TABLE}.id ;; }
+        }
+        view: events {
+          sql_table_name: shop.events ;;
+          dimension: account_id { sql: ${TABLE}.account_id ;; }
+          dimension: owner_id { sql: ${TABLE}.owner_id ;; }
+        }
+        """
+    )
+    declarations = [
+        """
+        join: accounts { sql_on: ${orders.id} = ${accounts.order_id} ;; }
+        join: regions { sql_on: ${owners.region_id} = ${regions.id} ;; }
+        join: owners { sql_on: ${orders.id} = ${owners.order_id} ;; }
+        join: events {
+          sql_on: ${accounts.id} = ${events.account_id} AND ${owners.id} = ${events.owner_id} ;;
+        }
+        """,
+        """
+        join: accounts { sql_on: ${orders.id} = ${accounts.order_id} ;; }
+        join: owners { sql_on: ${orders.id} = ${owners.order_id} ;; }
+        join: regions { sql_on: ${owners.region_id} = ${regions.id} ;; }
+        join: events {
+          sql_on: ${accounts.id} = ${events.account_id} AND ${owners.id} = ${events.owner_id} ;;
+        }
+        """,
+        """
+        join: accounts { sql_on: ${orders.id} = ${accounts.order_id} ;; }
+        join: events {
+          sql_on: ${accounts.id} = ${events.account_id} AND ${owners.id} = ${events.owner_id} ;;
+        }
+        join: regions { sql_on: ${owners.region_id} = ${regions.id} ;; }
+        join: owners { sql_on: ${orders.id} = ${owners.order_id} ;; }
+        """,
+        """
+        join: accounts { sql_on: ${orders.id} = ${accounts.order_id} ;; }
+        join: owners { sql_on: ${orders.id} = ${owners.order_id} ;; }
+        join: events {
+          sql_on: ${accounts.id} = ${events.account_id} AND ${owners.id} = ${events.owner_id} ;;
+        }
+        join: regions { sql_on: ${owners.region_id} = ${regions.id} ;; }
+        """,
+    ]
+    conversions = []
+    for joins in declarations:
+        (tmp_path / "shop.model.lkml").write_text(
+            f'include: "*.view"\nexplore: orders {{\n{joins}\n}}'
+        )
+        conversions.append(
+            convert(tmp_path / "shop.model.lkml", [], user_attributes={}, connection="metricflow")
+        )
+
+    def relationship_graph(conversion: Conversion) -> dict[str, list[tuple[str, str, Any]]]:
+        return {
+            dataset["name"]: sorted(
+                (relationship["name"], relationship["target"], relationship["key"])
+                for relationship in dataset.get("relationships", [])
+            )
+            for dataset in conversion.fragment["datasets"]
+        }
+
+    graphs = list(map(relationship_graph, conversions))
+    declared_graph = {
+        "orders": [
+            ("accounts", "accounts", [{"name": "order_id", "expr": "id"}]),
+            ("owners", "owners", [{"name": "order_id", "expr": "id"}]),
+        ],
+        "accounts": [],
+        "owners": [("regions", "regions", [{"name": "id", "expr": "region_id"}])],
+        "regions": [],
+    }
+    sibling_graph = {
+        "orders": [("accounts", "accounts", [{"name": "order_id", "expr": "id"}])],
+        "accounts": [
+            (
+                "events",
+                "events",
+                [
+                    {"name": "account_id", "expr": "id"},
+                    {"name": "owner_id", "expr": "owners.id"},
+                ],
+            ),
+            ("owners", "owners", [{"name": "order_id", "expr": "order_id"}]),
+        ],
+        "events": [],
+        "owners": [("regions", "regions", [{"name": "id", "expr": "region_id"}])],
+        "regions": [],
+    }
+    # Match main's behavior when regions already hangs off owners: it prevents moving that
+    # sibling. When events is considered before regions, the converter can safely reparent owners.
+    assert graphs == [declared_graph, declared_graph, sibling_graph, sibling_graph]
+    assert [conversion.skipped for conversion in conversions] == [
+        {"join on several views": ["events"]},
+        {"join on several views": ["events"]},
+        {},
+        {},
+    ]
+
+
+def test_two_parent_join_is_deferred_until_both_siblings_are_joined(tmp_path: Path) -> None:
+    (tmp_path / "product.view.lkml").write_text(_SIBLING_VIEWS)
+    (tmp_path / "product.model.lkml").write_text(
+        """
+        include: "*.view"
+        explore: timeline {
+          view_name: accounts
+          join: connections_timeline {
+            sql_on: ${accounts_timeline.day} = ${connections_timeline.day}
+              AND ${loyalty_accounts.id} = ${connections_timeline.loyalty_account_id} ;;
+            relationship: one_to_many
+          }
+          join: accounts_timeline {
+            sql_on: ${accounts_timeline.account_id} = ${accounts.id} ;;
+            relationship: one_to_many
+          }
+          join: loyalty_accounts {
+            sql_on: ${accounts.id} = ${loyalty_accounts.account_id} ;;
+            relationship: one_to_many
+          }
+        }
+        """
+    )
+    conversion = convert(
+        tmp_path / "product.model.lkml", [], user_attributes={}, connection="metricflow"
+    )
+
+    datasets = conversion.fragment["datasets"]
+    assert conversion.skipped == {}
+    assert [r["name"] for r in _member(datasets, "accounts")["relationships"]] == [
+        "accounts_timeline"
+    ]
+    assert set(_names(_member(datasets, "accounts_timeline")["relationships"])) == {
+        "loyalty_accounts",
+        "connections_timeline",
+    }
+
+
 def test_join_on_two_sibling_views_reads_the_sibling_as_its_explore_names_it(
     tmp_path: Path,
 ) -> None:
@@ -4688,3 +4845,91 @@ def test_dbt_yaml_reads_relations_in_the_fragment_s_dialect() -> None:
         "orders": "{{ ref('orders') }}",
         "quoted": '"analytics"."shop"."orders"',
     }
+
+
+def test_join_parent_can_be_declared_after_its_child(tmp_path: Path) -> None:
+    (tmp_path / "shop.view.lkml").write_text(
+        """
+        view: orders { sql_table_name: shop.orders ;; dimension: account_id { sql: ${TABLE}.account_id ;; } }
+        view: accounts { sql_table_name: shop.accounts ;; dimension: id { primary_key: yes sql: ${TABLE}.id ;; } dimension: owner_id { sql: ${TABLE}.owner_id ;; } }
+        view: owners { sql_table_name: shop.owners ;; dimension: id { primary_key: yes sql: ${TABLE}.id ;; } }
+        """
+    )
+    declarations = [
+        """
+      join: accounts { sql_on: ${orders.account_id} = ${accounts.id} ;; relationship: many_to_one }
+      join: owners { sql_on: ${accounts.owner_id} = ${owners.id} ;; relationship: many_to_one }
+        """,
+        """
+      join: owners { sql_on: ${accounts.owner_id} = ${owners.id} ;; relationship: many_to_one }
+      join: accounts { sql_on: ${orders.account_id} = ${accounts.id} ;; relationship: many_to_one }
+        """,
+    ]
+    conversions = []
+    emitted_join_orders = []
+    for joins in declarations:
+        (tmp_path / "shop.model.lkml").write_text(
+            f'include: "*.view"\nexplore: orders {{\n{joins}\n}}'
+        )
+        conversion = convert(
+            tmp_path / "shop.model.lkml", [], user_attributes={}, connection="metricflow"
+        )
+        conversions.append(conversion)
+        (explore,) = lkml.load(conversion.lookml["shop.model.lkml"])["explores"]
+        emitted_join_orders.append([join["name"] for join in explore["joins"]])
+
+    def relationship_graph(conversion: Conversion) -> dict[str, list[tuple[str, Any]]]:
+        return {
+            dataset["name"]: sorted(
+                (relationship["target"], relationship["key"])
+                for relationship in dataset.get("relationships", [])
+            )
+            for dataset in conversion.fragment["datasets"]
+        }
+
+    ordered_graph, forward_graph = map(relationship_graph, conversions)
+    assert ordered_graph == forward_graph
+    assert emitted_join_orders == [["accounts", "owners"], ["owners", "accounts"]]
+    accounts_relationship = _member(
+        _member(conversions[1].fragment["datasets"], "orders")["relationships"], "accounts"
+    )
+    owners_relationship = _member(
+        _member(conversions[1].fragment["datasets"], "accounts")["relationships"], "owners"
+    )
+    assert accounts_relationship["target"] == "accounts"
+    assert owners_relationship["target"] == "owners"
+    assert owners_relationship["key"] == [{"name": "id", "expr": "owner_id"}]
+    (forward_explore,) = lkml.load(conversions[1].lookml["shop.model.lkml"])["explores"]
+    assert {join["name"]: join.get("required_joins") for join in forward_explore["joins"]} == {
+        "owners": ["accounts"],
+        "accounts": None,
+    }
+
+
+@pytest.mark.parametrize(
+    ("joins", "unresolved"),
+    [
+        ("join: owners { sql_on: ${missing.id} = ${owners.id} ;; }", "owners"),
+        (
+            "join: owners { sql_on: ${accounts.id} = ${owners.id} ;; }"
+            " join: accounts { sql_on: ${owners.id} = ${accounts.id} ;; }",
+            "accounts.*owners",
+        ),
+    ],
+)
+def test_unresolved_join_parent_is_reported_without_partial_conversion(
+    tmp_path: Path, joins: str, unresolved: str
+) -> None:
+    (tmp_path / "orders.view.lkml").write_text(
+        "view: orders { sql_table_name: shop.orders ;; dimension: id { sql: ${TABLE}.id ;; } }"
+    )
+    (tmp_path / "owners.view.lkml").write_text(
+        "view: owners { sql_table_name: shop.owners ;; dimension: id { sql: ${TABLE}.id ;; } }"
+    )
+    (tmp_path / "accounts.view.lkml").write_text(
+        "view: accounts { sql_table_name: shop.accounts ;; dimension: id { sql: ${TABLE}.id ;; } }"
+    )
+    (tmp_path / "shop.model.lkml").write_text(f'include: "*.view"\nexplore: orders {{ {joins} }}')
+
+    with pytest.raises(ValueError, match=rf"Explore 'orders'.*{unresolved}"):
+        convert(tmp_path / "shop.model.lkml", [], user_attributes={}, connection="metricflow")
