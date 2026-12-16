@@ -289,6 +289,8 @@ class _Converter:
             deferred = []
             for index, join in enumerate(pending):
                 view = join["name"]
+                if not join.get("sql_on", "").strip() and self.required(view):
+                    self.skip_join_without_predicate(join)
                 if _relationship(join) not in _RELATIONSHIPS:
                     self.dropped[view] = f"{_relationship(join)} join"
                     continue
@@ -296,6 +298,9 @@ class _Converter:
                 # rows apart by their key.
                 if _relationship(join) == "one_to_many" and not self.primary_key(view):
                     self.dropped[view] = "one_to_many join without a primary key"
+                    continue
+                if not join.get("sql_on", "").strip():
+                    self.skip_join_without_predicate(join)
                     continue
                 # A relationship binds the parent's values, not a parameter, which would drop the term.
                 if _PARAMETER.search(join["sql_on"]):
@@ -371,6 +376,56 @@ class _Converter:
             )
             for view in self.paths
         }
+
+    def skip_join_without_predicate(self, join: dict[str, Any]) -> None:
+        """Skip an optional field-only join, or explain why a real join needs a predicate."""
+        view = join["name"]
+        source = self.views.get(view, {})
+        sql = (
+            [expression for _, definition in self.fields(view) for expression in _sqls(definition)]
+            if source
+            else []
+        )
+        has_external_fields = (
+            bool(sql)
+            and all(_REF.search(expression) for expression in sql)
+            and not any(_TABLE_COLUMN.search(expression) for expression in sql)
+            and any(
+                match[2] and match[1] != view
+                for expression in sql
+                for match in _REF.finditer(expression)
+            )
+        )
+        modifiers = join.keys() - {"name", "from", "label", "view_label", "fields", "sql_on", "sql"}
+        if join.get("type") == "left_outer":
+            modifiers.discard("type")
+        if join.get("relationship") == "one_to_one":
+            modifiers.discard("relationship")
+        has_source = {
+            "sql_table_name",
+            "derived_table",
+            "sql_always_where",
+            "sql_always_having",
+        } & source.keys()
+        has_required_dependency = self.required(view)
+        if (
+            not has_external_fields
+            or has_source
+            or modifiers
+            or join.get("sql", "").strip()
+            or has_required_dependency
+        ):
+            raise ValueError(
+                f"{self.explore['name']}'s join {view}: no convertible predicate. "
+                "Expected sql_on for a physical or required join."
+            )
+        self.dropped[view] = "source-less join without a predicate"
+
+    def required(self, view: str) -> bool:
+        return view in self.explore.get("always_join", []) or any(
+            view in candidate.get("required_joins", [])
+            for candidate in self.explore.get("joins", [])
+        )
 
     def sibling(self, join: dict[str, Any], parents: set[str]) -> str | None:
         """
@@ -1239,11 +1294,13 @@ class _Converter:
             for reason, names in skipped.items()
         }
 
-    def prune(self, view: str, entries: list[str]) -> list[str]:
+    def prune(self, view: str, entries: list[str], *, omitted_joins: bool = False) -> list[str]:
         """Drops references to skipped fields from a list of field references."""
 
         def is_skipped(entry: str) -> bool:
             target, _, name = entry.lstrip("-").rpartition(".")
+            if omitted_joins and target in self.dropped:
+                return True
             key = (target or view, name)
             # A bare name is the dimension's, else a dimension group's of that name.
             group = key not in self.definitions and key in self.groups
@@ -1251,9 +1308,13 @@ class _Converter:
 
         return [entry for entry in entries if not is_skipped(entry)]
 
-    def prune_lists(self, view: str, node: dict[str, Any]) -> dict[str, Any]:
+    def prune_lists(
+        self, view: str, node: dict[str, Any], *, omitted_joins: bool = False
+    ) -> dict[str, Any]:
         return {
-            key: self.prune(view, value) if key in _FIELD_LISTS else value
+            key: self.prune(view, value, omitted_joins=omitted_joins)
+            if key in _FIELD_LISTS
+            else value
             for key, value in node.items()
         }
 
@@ -1536,7 +1597,7 @@ class _Converter:
 
     def lookml_explore(self, catalog: str) -> dict[str, Any]:
         explore = {
-            **self.prune_lists(self.base, self.explore),
+            **self.prune_lists(self.base, self.explore, omitted_joins=True),
             "sql_table_name": self.sql_table_name(catalog),
         }
         # Without its `from`: a join from another view has a converted view of its own, whose
@@ -1547,7 +1608,9 @@ class _Converter:
         explore["joins"] = [
             {
                 **self.prune_lists(
-                    join["name"], _without(join, "sql_on", "sql_table_name", "from")
+                    join["name"],
+                    _without(join, "sql_on", "sql_table_name", "from"),
+                    omitted_joins=True,
                 ),
                 "sql": "",
                 **wheres[join["name"]],

@@ -189,6 +189,244 @@ def test_conversion_reads_a_column_named_like_a_keyword(tmp_path: Path) -> None:
     assert conversion.skipped == {}
 
 
+@pytest.mark.parametrize(
+    "field_only_join",
+    [
+        "join: helpers {}",
+        "join: helpers { sql_on: ;; }",
+        "join: helpers { sql: ;; relationship: one_to_one view_label: Helpers }",
+    ],
+)
+def test_source_less_field_only_join_is_skipped_with_its_valid_sibling(
+    tmp_path: Path, field_only_join: str
+) -> None:
+    (tmp_path / "orders.view.lkml").write_text(
+        """
+        view: orders {
+          sql_table_name: shop.orders ;;
+          dimension: id { primary_key: yes }
+        }
+        """
+    )
+    (tmp_path / "items.view.lkml").write_text(
+        """
+        view: items {
+          sql_table_name: shop.items ;;
+          dimension: order_id {}
+        }
+        """
+    )
+    (tmp_path / "helpers.view.lkml").write_text(
+        """
+        view: helpers {
+          dimension: has_order { type: yesno sql: ${orders.id} > 0 ;; }
+        }
+        """
+    )
+    (tmp_path / "shop.model.lkml").write_text(
+        """
+        include: "*.view"
+        explore: orders {
+          FIELD_ONLY_JOIN
+          fields: [orders.id, helpers.has_order, items.order_id]
+          join: items { sql_on: ${orders.id} = ${items.order_id} ;; }
+        }
+        """.replace("FIELD_ONLY_JOIN", field_only_join)
+    )
+
+    conversion = convert(
+        tmp_path / "shop.model.lkml", [], user_attributes={}, connection="metricflow"
+    )
+
+    assert _names(conversion.fragment["datasets"]) == ["orders", "items"]
+    relationships = _member(conversion.fragment["datasets"], "orders")["relationships"]
+    assert [relationship["target"] for relationship in relationships] == ["items"]
+    explore = _member(lkml.load(conversion.lookml["shop.model.lkml"])["explores"], "orders")
+    assert explore["fields"] == ["orders.id", "items.order_id"]
+    assert [join["name"] for join in explore["joins"]] == ["items"]
+    assert conversion.skipped == {"source-less join without a predicate": ["helpers"]}
+
+
+@pytest.mark.parametrize("dependency", ["always_join: [helpers]", "required_joins: [helpers]"])
+def test_required_field_only_join_without_a_predicate_is_an_error(
+    tmp_path: Path, dependency: str
+) -> None:
+    (tmp_path / "orders.view.lkml").write_text(
+        "view: orders { sql_table_name: shop.orders ;; dimension: id { primary_key: yes } }"
+    )
+    (tmp_path / "helpers.view.lkml").write_text(
+        "view: helpers { dimension: has_order { type: yesno sql: ${orders.id} > 0 ;; } }"
+    )
+    if dependency.startswith("always_join"):
+        explore = f"{dependency} join: helpers {{}}"
+    else:
+        explore = (
+            "join: helpers {} join: items { sql_on: ${orders.id} = ${items.order_id} ;; "
+            f"{dependency} }}"
+        )
+        (tmp_path / "items.view.lkml").write_text(
+            "view: items { sql_table_name: shop.items ;; dimension: order_id {} }"
+        )
+    (tmp_path / "shop.model.lkml").write_text(f'include: "*.view"\nexplore: orders {{ {explore} }}')
+
+    with pytest.raises(ValueError, match=r"orders's join helpers: no convertible predicate"):
+        convert(tmp_path / "shop.model.lkml", [], user_attributes={}, connection="metricflow")
+
+
+@pytest.mark.parametrize("dependency", ["always_join: [helpers]", "required_joins: [helpers]"])
+@pytest.mark.parametrize("relationship", ["one_to_many", "cross"])
+def test_required_keyless_one_to_many_join_without_a_predicate_is_an_error(
+    tmp_path: Path, dependency: str, relationship: str
+) -> None:
+    (tmp_path / "orders.view.lkml").write_text(
+        "view: orders { sql_table_name: shop.orders ;; dimension: id { primary_key: yes } }"
+    )
+    (tmp_path / "helpers.view.lkml").write_text(
+        "view: helpers { dimension: has_order { type: yesno sql: ${orders.id} > 0 ;; } }"
+    )
+    if dependency.startswith("always_join"):
+        explore = f"{dependency} join: helpers {{ relationship: {relationship} }}"
+    else:
+        (tmp_path / "items.view.lkml").write_text(
+            "view: items { sql_table_name: shop.items ;; dimension: order_id {} }"
+        )
+        explore = (
+            f"join: helpers {{ relationship: {relationship} }} "
+            "join: items { sql_on: ${orders.id} = ${items.order_id} ;; "
+            f"{dependency} }}"
+        )
+    (tmp_path / "shop.model.lkml").write_text(f'include: "*.view"\nexplore: orders {{ {explore} }}')
+
+    with pytest.raises(ValueError, match=r"orders's join helpers: no convertible predicate"):
+        convert(tmp_path / "shop.model.lkml", [], user_attributes={}, connection="metricflow")
+
+
+def test_keyless_one_to_many_join_without_a_predicate_keeps_its_skip_diagnostic(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "orders.view.lkml").write_text(
+        "view: orders { sql_table_name: shop.orders ;; dimension: id { primary_key: yes } }"
+    )
+    (tmp_path / "helpers.view.lkml").write_text(
+        "view: helpers { dimension: has_order { type: yesno sql: ${orders.id} > 0 ;; } }"
+    )
+    (tmp_path / "shop.model.lkml").write_text(
+        """include: "*.view"
+explore: orders {
+  join: helpers {
+    sql: LEFT JOIN shop.helpers ;;
+    relationship: one_to_many
+  }
+}"""
+    )
+
+    conversion = convert(
+        tmp_path / "shop.model.lkml", [], user_attributes={}, connection="metricflow"
+    )
+
+    assert _names(conversion.fragment["datasets"]) == ["orders"]
+    assert conversion.skipped == {"one_to_many join without a primary key": ["helpers"]}
+
+
+@pytest.mark.parametrize(
+    ("field_entry", "join"),
+    [
+        ("helpers.has_order", "join: helpers {}"),
+        ("-helpers.has_order", "join: helpers {}"),
+        ("helper_alias.has_order", "join: helper_alias { from: helpers }"),
+    ],
+)
+def test_field_only_join_pruning_does_not_change_a_shared_view_definition(
+    tmp_path: Path, field_entry: str, join: str
+) -> None:
+    (tmp_path / "orders.view.lkml").write_text(
+        """
+        view: orders {
+          sql_table_name: shop.orders ;;
+          dimension: id { primary_key: yes }
+          measure: orders_count { type: count drill_fields: [id, helpers.has_order] }
+        }
+        """
+    )
+    (tmp_path / "helpers.view.lkml").write_text(
+        "view: helpers { dimension: has_order { type: yesno sql: ${orders.id} > 0 ;; } }"
+    )
+    (tmp_path / "accounts.view.lkml").write_text(
+        "view: accounts { sql_table_name: shop.accounts ;; dimension: id { primary_key: yes } }"
+    )
+    (tmp_path / "shop.model.lkml").write_text(
+        """
+        include: "*.view"
+        explore: orders {
+          fields: [orders.orders_count, FIELD_ENTRY]
+          JOIN_DECLARATION
+        }
+        explore: accounts {
+          join: orders { sql_on: ${accounts.id} = ${orders.id} ;; }
+        }
+        """.replace("FIELD_ENTRY", field_entry).replace("JOIN_DECLARATION", join)
+    )
+
+    conversion = convert(
+        tmp_path / "shop.model.lkml", [], user_attributes={}, connection="metricflow"
+    )
+
+    parsed_views = lkml.load(conversion.lookml["orders.view.lkml"])["views"]
+    (orders,) = parsed_views
+    assert orders["measures"][0]["drill_fields"] == ["id", "helpers.has_order"]
+    explores = lkml.load(conversion.lookml["shop.model.lkml"])["explores"]
+    by_name = {explore["name"]: explore for explore in explores}
+    assert by_name["orders"]["fields"] == ["orders.orders_count"]
+    assert [join["name"] for join in by_name["accounts"]["joins"]] == ["orders"]
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        "foreign_key: id",
+        "sql_foreign_key: ${orders.id} ;;",
+        "type: inner",
+        "sql_where: ${orders.id} > 0 ;;",
+        "sql: LEFT JOIN shop.other ;;",
+    ],
+)
+def test_source_less_join_with_declared_semantics_is_an_error(
+    tmp_path: Path, declaration: str
+) -> None:
+    (tmp_path / "orders.view.lkml").write_text(
+        "view: orders { sql_table_name: shop.orders ;; dimension: id { primary_key: yes } }"
+    )
+    (tmp_path / "helpers.view.lkml").write_text(
+        "view: helpers { dimension: has_order { type: yesno sql: ${orders.id} > 0 ;; } }"
+    )
+    (tmp_path / "shop.model.lkml").write_text(
+        f"""include: "*.view"
+explore: orders {{
+  join: helpers {{ {declaration} }}
+}}
+"""
+    )
+
+    with pytest.raises(ValueError, match=r"orders.*join helpers.*predicate"):
+        convert(tmp_path / "shop.model.lkml", [], user_attributes={}, connection="metricflow")
+
+
+@pytest.mark.parametrize("source", ["sql_table_name: shop.helpers ;;", ""])
+def test_physical_join_without_a_predicate_has_an_explore_error(
+    tmp_path: Path, source: str
+) -> None:
+    (tmp_path / "orders.view.lkml").write_text(
+        "view: orders { sql_table_name: shop.orders ;; dimension: id { primary_key: yes } }"
+    )
+    (tmp_path / "helpers.view.lkml").write_text(f"view: helpers {{ {source} dimension: id {{}} }}")
+    (tmp_path / "shop.model.lkml").write_text(
+        'include: "*.view"\nexplore: orders { join: helpers {} }'
+    )
+
+    with pytest.raises(ValueError, match=r"orders.*join helpers.*predicate"):
+        convert(tmp_path / "shop.model.lkml", [], user_attributes={}, connection="metricflow")
+
+
 def test_unquoted_parameter_substitution_skips_only_the_unsupported_field(tmp_path: Path) -> None:
     (tmp_path / "orders.view.lkml").write_text(
         """
