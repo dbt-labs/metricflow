@@ -15,6 +15,19 @@ server_path()  # e.g. .../site-packages/metricflow_sql_sidecar/bin/metricflow-se
 Its first run unpacks it into the user's cache, `~/Library/Caches/nce` and `pex` on macOS and
 `~/.cache` on Linux, which takes a few seconds; later runs start at once.
 
+The executable is a scie, whose launcher finds its own file through `/proc/self/exe` on Linux, so
+it can't start where `/proc` isn't mounted, as in some sandboxed environments. On Linux,
+`server_command` runs the same CPython and PEX without the launcher, unpacked into the user's cache
+on first use and checked against the scie's manifest, in an environment without the variables that
+configure Python or a PEX. Elsewhere it runs the executable itself:
+
+```python
+from metricflow_sql_sidecar import server_command
+
+command = server_command()
+subprocess.run([*command.argv, "--help"], env=command.env)
+```
+
 ## Building
 
 Each wheel is built for the platform it's built on, from the workspace's metricflow-sql and the

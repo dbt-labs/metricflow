@@ -1,5 +1,6 @@
 """Checks an installed metricflow-sql-sidecar: its executable serves a bundle with a page's YAML
-frontmatter, and compiles a query, and converts a legacy MetricFlow semantic manifest.
+frontmatter, and compiles a query, and converts a legacy MetricFlow semantic manifest; and so does
+`server_command`, which on Linux runs the executable's payload without its launcher.
 
     python smoke_test.py
 
@@ -17,7 +18,7 @@ import tempfile
 import urllib.request
 from pathlib import Path
 
-from metricflow_sql_sidecar import server_path
+from metricflow_sql_sidecar import server_command, server_path
 
 logger = logging.getLogger(__name__)
 
@@ -61,13 +62,21 @@ SEMANTIC_MANIFEST = {
 
 
 def main() -> None:
+    check([str(server_path())], env=None)
+    with tempfile.TemporaryDirectory() as cache:
+        command = server_command(Path(cache))
+        check(command.argv, command.env)
+
+
+def check(server: list[str], env: dict[str, str] | None) -> None:
+    """`server` serves a bundle, compiles a query and converts a legacy manifest, run in `env`."""
     with tempfile.TemporaryDirectory() as directory:
         Path(directory, "fragment.json").write_text(json.dumps(FRAGMENT))
         Path(directory, "wiki").mkdir()
         Path(directory, "wiki", "guide.md").write_text(PAGE)
-        command = [str(server_path()), "--bundle", directory, "--catalog", "smoke"]
+        command = [*server, "--bundle", directory, "--catalog", "smoke"]
         with subprocess.Popen(
-            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env
         ) as process:
             assert process.stdin is not None
             assert process.stdout is not None
@@ -92,16 +101,16 @@ def main() -> None:
         sys.exit(f"Compiled to read {compiled['tables']}, not shop.main.orders")
     if returncode != 0:
         sys.exit(f"The server exited with {returncode}")
-    convert_legacy()
+    convert_legacy(server, env)
 
 
-def convert_legacy() -> None:
+def convert_legacy(server: list[str], env: dict[str, str] | None) -> None:
     """`convert-legacy` writes the fragment of a legacy semantic manifest."""
     with tempfile.TemporaryDirectory() as directory:
         manifest, fragment = Path(directory, "semantic_manifest.json"), Path(directory, "out.json")
         manifest.write_text(json.dumps(SEMANTIC_MANIFEST))
-        command = [str(server_path()), "convert-legacy", str(manifest), str(fragment)]
-        subprocess.run([*command, "--bundle", "smoke", "--dialect", "duckdb"], check=True)
+        command = [*server, "convert-legacy", str(manifest), str(fragment)]
+        subprocess.run([*command, "--bundle", "smoke", "--dialect", "duckdb"], check=True, env=env)
         metrics = json.loads(fragment.read_text())["constellations"][0]["metrics"]
     print(metrics)
     if [metric["expr"] for metric in metrics] != ["AGG(orders.msr_revenue)"]:

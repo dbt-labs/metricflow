@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 
 pytest.importorskip("dbt.cli.main")
 semantics = pytest.importorskip("dbt_metricflow_sql.semantics")
+plugin = pytest.importorskip("dbt_metricflow_sql.plugin")
 
 # Legacy semantics of the shop's orders, named like the v2 semantics it declares: the dataset
 # `orders`, the entity `customer` and the metric `revenue`, which the `legacy` namespace keeps apart.
@@ -262,6 +263,74 @@ def test_parse_reuses_the_conversion_while_the_semantics_dont_change(
     assert _runs(log) == ["convert-legacy"]
     assert _bundle(project).files[semantics.LEGACY_FRAGMENT] == fragment
     assert UNCONVERTED in capsys.readouterr().out
+
+
+def test_parse_with_a_cached_conversion_doesnt_need_the_sidecar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _project(tmp_path, monkeypatch)
+    command, log = _recording_server(tmp_path)
+    monkeypatch.setattr(plugin, "_server_command", lambda config: (command, None))
+    first = invoke(project, "parse")
+    assert first.success, first.exception
+    fragment = _bundle(project).files[semantics.LEGACY_FRAGMENT]
+
+    def unavailable(config: object) -> tuple[list[str], None]:
+        raise plugin.MetricFlowError("unpacking metricflow-sql-sidecar's server failed")
+
+    monkeypatch.setattr(plugin, "_server_command", unavailable)
+    second = invoke(project, "parse")
+
+    # The sidecar's command is found, and its payload unpacked, only when the conversion runs.
+    assert second.success, second.exception
+    assert _runs(log) == ["convert-legacy"]
+    assert _bundle(project).files[semantics.LEGACY_FRAGMENT] == fragment
+
+
+@pytest.mark.parametrize("repaired", [True, False])
+def test_a_conversion_that_fails_runs_once_more_after_the_sidecar_is_repaired(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, repaired: bool
+) -> None:
+    project = _project(tmp_path, monkeypatch)
+    command, log = _recording_server(tmp_path)
+    damaged = [sys.executable, "-c", "raise SystemExit(\"can't find '__main__' module\")"]
+    installs = [damaged, command]
+    monkeypatch.setattr(plugin, "_server_command", lambda config: (installs[0], None))
+    repairs = []
+
+    def repair() -> bool:
+        repairs.append(installs.pop(0))
+        return repaired
+
+    monkeypatch.setattr(plugin, "_repaired_sidecar", repair)
+
+    result = invoke(project, "parse")
+
+    # A failed conversion only warns, so the parse succeeds either way.
+    assert result.success, result.exception
+    assert len(repairs) == 1
+    assert _runs(log) == (["convert-legacy"] if repaired else [])
+
+
+def test_the_var_s_command_is_never_repaired(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _project(tmp_path, monkeypatch)
+    repairs: list[None] = []
+    monkeypatch.setattr(plugin, "_repaired_sidecar", lambda: bool(repairs.append(None)))
+
+    result = invoke(
+        project,
+        "parse",
+        dbt_vars={
+            "metricflow_convert_legacy": True,
+            "metricflow_server": [sys.executable, "-c", "raise SystemExit(1)"],
+        },
+    )
+
+    # The explicit var makes a failed conversion fail the parse.
+    assert not result.success
+    assert repairs == []
 
 
 def test_parse_converts_again_when_the_semantics_change(

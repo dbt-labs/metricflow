@@ -61,7 +61,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from importlib import metadata
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from dbt.adapters.factory import get_adapter, get_adapter_by_type
 from dbt.artifacts.resources.base import FileHash
@@ -231,13 +231,19 @@ class MetricflowManager:
             if self._server is None and self._start_failure is None:
                 try:
                     self.bundle(manifest, config)
-                    self._server = ServerProcess(
-                        _server_command(config),
-                        _target(config) / BUNDLE_DIRECTORY,
-                        catalog=config.project_name,
-                        log=_target(config) / SERVER_LOG,
-                        cwd=Path(config.project_root),
-                    )
+
+                    def start() -> ServerProcess:
+                        command, env = _server_command(config)
+                        return ServerProcess(
+                            command,
+                            _target(config) / BUNDLE_DIRECTORY,
+                            catalog=config.project_name,
+                            log=_target(config) / SERVER_LOG,
+                            cwd=Path(config.project_root),
+                            env=env,
+                        )
+
+                    self._server = _repairing(config, start)
                     fire_event(Note(msg=f"MetricFlow: started the server at {self._server.url}"))
                 except (MetricFlowError, SemanticsError) as error:
                     self._start_failure = error
@@ -343,32 +349,77 @@ def _target(config: RuntimeConfig) -> Path:
     return Path(config.project_target_path)
 
 
-def _server_command(config: RuntimeConfig) -> list[str]:
+def _server_command(config: RuntimeConfig) -> tuple[list[str], dict[str, str] | None]:
     """
     The root project's `metricflow_server` var: a command, as a list of arguments or a string to
     split as a shell would. Rendered as a model's `var()` would be, so Jinja such as `env_var()`
     in it applies. Without it, metricflow-sql-sidecar's `metricflow-serve`, which the `sidecar`
     extra installs: a project without MetricFlow models never runs a server, so needn't install it.
+    With the command, the environment to run it in: None, this process's, for the var's.
     """
-    context = generate_macro_context(config)
-    value = context["var"](SERVER_VAR, None)
-    if type(value) is list:
-        command = [str(get_rendered(str(argument), context)) for argument in value]
-    elif value is not None:
-        command = shlex.split(str(get_rendered(str(value), context)))
-    else:
-        command = []
+    command = _configured_server(config)
     if command:
-        return command
+        return command, None
     try:
-        from metricflow_sql_sidecar import server_path  # noqa: PLC0415 - an optional extra
+        from metricflow_sql_sidecar import server_command  # noqa: PLC0415 - an optional extra
 
-        return [str(server_path())]
+        # On Linux, its payload, not its executable: the executable's launcher needs /proc there,
+        # which some sandboxed environments don't mount.
+        sidecar = server_command()
+        return sidecar.argv, sidecar.env
     except (ImportError, FileNotFoundError) as e:
         raise MetricFlowError(
             f"{e}: install dbt-metricflow-sql[sidecar], or set the `{SERVER_VAR}` var to the "
             "command that runs the MetricFlow server"
         ) from e
+    except (OSError, ValueError) as e:
+        raise MetricFlowError(
+            f"unpacking metricflow-sql-sidecar's server failed: {e}; reinstall "
+            f"dbt-metricflow-sql[sidecar], or set the `{SERVER_VAR}` var to the command that runs "
+            "the MetricFlow server"
+        ) from e
+
+
+_T = TypeVar("_T")
+
+
+def _repairing(config: RuntimeConfig, run: Callable[[], _T]) -> _T:
+    """
+    `run`, and once more if it fails and metricflow-sql-sidecar finds its install damaged and
+    unpacks it again. Not for the `metricflow_server` var's command, which this doesn't install.
+    """
+    try:
+        return run()
+    except MetricFlowError:
+        if _configured_server(config) or not _repaired_sidecar():
+            raise
+    return run()
+
+
+def _repaired_sidecar() -> bool:
+    """Whether metricflow-sql-sidecar found its install damaged, and unpacked it again."""
+    try:
+        from metricflow_sql_sidecar import repair_server  # noqa: PLC0415 - an optional extra
+
+        return repair_server()
+    except (ImportError, FileNotFoundError):
+        return False  # no sidecar to repair
+    except (OSError, ValueError) as error:
+        fire_event(
+            Note(msg=f"MetricFlow: couldn't check metricflow-sql-sidecar's install: {error}")
+        )
+        return False
+
+
+def _configured_server(config: RuntimeConfig) -> list[str]:
+    """The `metricflow_server` var's command, as `_server_command` reads it; empty without it."""
+    context = generate_macro_context(config)
+    value = context["var"](SERVER_VAR, None)
+    if type(value) is list:
+        return [str(get_rendered(str(argument), context)) for argument in value]
+    if value is not None:
+        return shlex.split(str(get_rendered(str(value), context)))
+    return []
 
 
 def _var(config: Project, name: str) -> str | None:
@@ -465,27 +516,30 @@ def _legacy_converter(config: RuntimeConfig) -> LegacyConverter:
     """
     The server command's `convert-legacy`, run on the project's legacy semantic manifest in
     `target/`, and cached there. Parse needs the server command only for a project with legacy
-    semantics, and only when they've changed.
+    semantics, and only when they've changed: the sidecar is unpacked only then.
     """
 
     def convert(
         manifest: dict[str, Any], check: Callable[[dict[str, Any]], None]
     ) -> tuple[dict[str, Any], list[str]]:
-        command = _server_command(config)
-        # What the conversion depends on besides its input: the command, and what it may run.
+        # What the conversion depends on besides its input. The sidecar's version stands for its
+        # command.
         identity = {
-            "command": command,
+            "command": _configured_server(config),
             "versions": {name: _version(name) for name in _CONVERTER_DISTRIBUTIONS},
         }
-        return convert_legacy(
-            command,
-            identity,
-            manifest,
-            _target(config) / LEGACY_DIRECTORY,
-            bundle=config.project_name,
-            dialect=config.credentials.type,
-            cwd=Path(config.project_root),
-            check=check,
+        return _repairing(
+            config,
+            lambda: convert_legacy(
+                lambda: _server_command(config),
+                identity,
+                manifest,
+                _target(config) / LEGACY_DIRECTORY,
+                bundle=config.project_name,
+                dialect=config.credentials.type,
+                cwd=Path(config.project_root),
+                check=check,
+            ),
         )
 
     return convert

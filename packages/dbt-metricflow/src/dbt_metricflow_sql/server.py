@@ -27,7 +27,7 @@ import signal
 import subprocess
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import IO, Any
 
@@ -53,7 +53,13 @@ class ServerProcess:
     """A running server; `url` is where it listens. Raises `MetricFlowError` if it won't start."""
 
     def __init__(
-        self, command: list[str], bundle: Path, catalog: str, log: Path, cwd: Path
+        self,
+        command: list[str],
+        bundle: Path,
+        catalog: str,
+        log: Path,
+        cwd: Path,
+        env: Mapping[str, str] | None = None,
     ) -> None:
         self._log = log
         log.parent.mkdir(parents=True, exist_ok=True)
@@ -63,6 +69,7 @@ class ServerProcess:
             self._process = subprocess.Popen(
                 argv,
                 cwd=cwd,
+                env=env,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=self._log_file,
@@ -144,7 +151,7 @@ def _read_address(stdout: IO[bytes], addresses: queue.Queue[dict[str, Any] | Non
 
 
 def convert_legacy(
-    command: list[str],
+    server: Callable[[], tuple[list[str], Mapping[str, str] | None]],
     identity: dict[str, Any],
     manifest: dict[str, Any],
     directory: Path,
@@ -156,7 +163,8 @@ def convert_legacy(
     """
     `manifest`, a legacy semantic manifest, as a fragment of `bundle`, and what wasn't converted,
     by the server command's `convert-legacy`, which reads and writes files in `directory`.
-    `check` raises for a fragment that isn't valid.
+    `server` gives that command and the environment to run it in, None for this process's; it's
+    called only when the conversion runs. `check` raises for a fragment that isn't valid.
 
     The result is cached in `directory`, keyed by the manifest, the converter's `identity`, e.g.
     its command and version, `bundle`, `dialect` and the cache's version: while the key matches,
@@ -175,6 +183,7 @@ def convert_legacy(
     cache.unlink(missing_ok=True)
     source.write_text(text)
     target.unlink(missing_ok=True)
+    command, env = server()
     argv = [
         *command,
         _CONVERT_LEGACY,
@@ -189,6 +198,7 @@ def convert_legacy(
         result = subprocess.run(
             argv,
             cwd=cwd,
+            env=env,
             capture_output=True,
             text=True,
             timeout=_CONVERT_TIMEOUT_SECONDS,
