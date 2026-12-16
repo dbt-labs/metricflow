@@ -37,6 +37,7 @@ import json
 import logging
 import operator
 import re
+import textwrap
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
@@ -212,6 +213,9 @@ class Conversion:
     """LookML files, keyed by file name."""
     skipped: dict[str, list[str]]
     """Fields left out, e.g. `revenue.owner_label`, keyed by why."""
+    groups: dict[str, dict[str, str]] = field(default_factory=dict)
+    """By dataset, the group each calculation is listed under in dbt YAML, keyed by its name: its
+    LookML field's `group_label`, or `Aggregates` for a measure's and the value it aggregates."""
 
 
 class _Skip(Exception):
@@ -2650,6 +2654,7 @@ def _convert(
     datasets: dict[str, Any] = {}
     # The datasets whose measures convert, which count their rows.
     measured: set[str] = set()
+    groups: dict[str, dict[str, str]] = {}
     skipped: dict[str, list[str]] = {}
     lookml_explores = []
     explore_views: dict[str, dict[str, Any]] = {}
@@ -2681,13 +2686,22 @@ def _convert(
             skipped[reason] = list(dict.fromkeys([*skipped.get(reason, []), *names]))
 
         explore_datasets = {view: converter.dataset(view) for view in converter.paths}
-        measured.update(
-            converter.dataset_name(view)
-            for view in converter.paths
-            for kind, definition in converter.fields(view)
-            if kind == "measures"
-            and not isinstance(converter.result(view, definition["name"], kind), _Skip)
-        )
+        for view in converter.paths:
+            name = converter.dataset_name(view)
+            for kind, lookml_field in converter.fields(view):
+                if isinstance(converter.result(view, lookml_field["name"], kind), _Skip):
+                    continue
+                if kind == "measures":
+                    measured.add(name)
+                if kind == "measures" or "value_of" in lookml_field:
+                    group = _AGGREGATES_GROUP
+                else:
+                    label = str(lookml_field.get("group_label", ""))
+                    # It's written as a comment, which ends at a line break.
+                    group = " ".join("".join(c for c in label if c.isprintable()).split())
+                if group:
+                    calculation = converter.calculation(view, kind, lookml_field["name"])
+                    groups.setdefault(name, {}).setdefault(calculation, group)
 
         edges = [
             (converter.parents[view], view, converter.relationship_name(view), join, key)
@@ -2858,27 +2872,55 @@ def _convert(
                     query["model"] = model_name
         text = yaml.dump(document, Dumper=_DashboardDumper) if changed else ""
         lookml_files[dashboard.name] = text or dashboard.read_text()
-    return Conversion(fragment=fragment, lookml=lookml_files, skipped=skipped)
+    return Conversion(fragment=fragment, lookml=lookml_files, skipped=skipped, groups=groups)
 
 
 # A dataset's lists that metricflow-sql loads as empty when they're left out.
 _EMPTY_BY_DEFAULT = ("parameters", "primary_key", "unique_keys", "calculations", "relationships")
-_DBT_YAML_HEADER_PREFIX = "# Converted from the LookML with metricflow-sql "
+_DBT_YAML_HEADER_PREFIX = "# Generated from the LookML by metricflow-sql "
+# Older converters' header, whose files `write_dbt_yaml` replaces too.
+_OLD_DBT_YAML_HEADER_PREFIX = "# Converted from the LookML with metricflow-sql "
+# A dataset's sections in dbt YAML, in order, by their banner; the keys in none of them lead.
+_DBT_YAML_SECTIONS = {
+    "Keys": ("primary_key", "unique_keys"),
+    "Relationships": ("relationships",),
+    "Source columns": ("source",),
+    "Calculations": ("calculations",),
+    "Parameters": ("parameters",),
+}
+_AGGREGATES_GROUP = "Aggregates"
 # Jinja, which dbt renders in a schema file's strings, e.g. `{{ x }}`, `{% if %}` or `{# #}`.
 _JINJA = re.compile(r"\{[{%#]")
 
 
 class _DbtDumper(yaml.SafeDumper):
-    """Writes a string with line breaks, e.g. a derived table's SQL, as a block."""
+    """Writes a string with line breaks, e.g. a derived table's SQL, as a block, and indents a
+    block list under its key."""
+
+    @override
+    def increase_indent(self, flow: bool = False, indentless: bool = False) -> None:
+        super().increase_indent(flow, False)
 
 
 def _represent_str(dumper: yaml.SafeDumper, value: str) -> yaml.Node:
-    return dumper.represent_scalar(
-        "tag:yaml.org,2002:str", value, style="|" if "\n" in value else None
-    )
+    # A block keeping trailing blank lines would also keep the blank line after its section.
+    block = "\n" in value and not value.endswith("\n\n")
+    return dumper.represent_scalar("tag:yaml.org,2002:str", value, style="|" if block else None)
 
 
 _DbtDumper.add_representer(str, _represent_str)
+
+
+class _Flow(list[Any]):
+    """A list written on one line, e.g. a unique key of fields, `[order_id, line]`."""
+
+
+_DbtDumper.add_representer(
+    _Flow,
+    lambda dumper, value: dumper.represent_sequence(
+        "tag:yaml.org,2002:seq", value, flow_style=True
+    ),
+)
 
 
 def _relations(manifest: dict[str, Any], dialect: str) -> dict[tuple[str, ...], str]:
@@ -2954,30 +2996,78 @@ def _dbt_dataset(
     return dataset
 
 
-def dbt_yaml(fragment: dict[str, Any], manifest: dict[str, Any] | None = None) -> dict[str, str]:
+def _dump(value: Any, indent: int) -> str:
+    """`value` as YAML to be indented by `indent`, folded at 100 columns."""
+    return yaml.dump(
+        value, Dumper=_DbtDumper, sort_keys=False, width=100 - indent, allow_unicode=True
+    )
+
+
+def _indented(text: str, spaces: int) -> str:
+    return textwrap.indent(text, " " * spaces, lambda line: line != "\n")
+
+
+def _calculations_yaml(calculations: list[dict[str, Any]], groups: dict[str, str]) -> str:
+    """
+    `calculations` under a comment naming each group, keeping their order within it: first those
+    in no group, then each group as it first appears, then the aggregates.
+    """
+    grouped: dict[str, list[dict[str, Any]]] = {"": []}
+    for calculation in calculations:
+        grouped.setdefault(groups.get(calculation["name"], ""), []).append(calculation)
+    grouped[_AGGREGATES_GROUP] = grouped.pop(_AGGREGATES_GROUP, [])
+    blocks = [
+        (f"# {group}\n" if group else "") + _dump(members, 8)
+        for group, members in grouped.items()
+        if members
+    ]
+    return "calculations:\n" + _indented("\n".join(blocks), 2)
+
+
+def _dataset_yaml(dataset: dict[str, Any], groups: dict[str, str]) -> str:
+    """`dataset` as a list item, its sections under banners and apart by a blank line."""
+    if "unique_keys" in dataset:
+        dataset["unique_keys"] = [
+            _Flow(key) if all(isinstance(part, str) and part.isprintable() for part in key) else key
+            for key in dataset["unique_keys"]
+        ]
+    sections = []
+    for title, keys in _DBT_YAML_SECTIONS.items():
+        if section := {key: dataset.pop(key) for key in keys if key in dataset}:
+            body = (
+                _calculations_yaml(section["calculations"], groups)
+                if "calculations" in section
+                else _dump(section, 6)
+            )
+            sections.append(f"# ── {title} ".ljust(44, "─") + f"\n{body}")
+    return "- " + _indented("\n".join([_dump(dataset, 6), *sections]), 2)[2:]
+
+
+def dbt_yaml(
+    fragment: dict[str, Any],
+    manifest: dict[str, Any] | None = None,
+    groups: dict[str, dict[str, str]] | None = None,
+) -> dict[str, str]:
     """
     `fragment`'s datasets as dbt schema files, keyed by file name: one for each LookML view, e.g.
     `orders.yml`, under the `knowledge` key dbt-metricflow-sql reads. A dataset whose table one of
     `manifest`'s models, seeds, snapshots or sources builds reads it as `{{ ref(...) }}` or
     `{{ source(...) }}`. A string dbt would render as Jinja is kept from it in `{% raw %}`.
+    Calculations are listed by `groups`, `Conversion.groups`.
     """
     # dbt reads the YAML in its warehouse's dialect, the fragment's.
     dialect = fragment["dialect"]
     relations = _relations(manifest, dialect) if manifest else {}
-    files: dict[str, list[dict[str, Any]]] = {}
+    files: dict[str, list[str]] = {}
     for dataset in fragment["datasets"]:
         view = dataset.get("meta", {}).get("lookml", {}).get("view", dataset["name"])
-        files.setdefault(f"{view}.yml", []).append(_dbt_dataset(dataset, relations, dialect))
-    header = f"{_DBT_YAML_HEADER_PREFIX}{__version__}.\n"
-    return {
-        name: header
-        + yaml.dump(
-            {"version": 2, "knowledge": {"datasets": datasets}},
-            Dumper=_DbtDumper,
-            sort_keys=False,
-            width=100,
-            allow_unicode=True,
+        text = _dataset_yaml(
+            _dbt_dataset(dataset, relations, dialect), (groups or {}).get(view, {})
         )
+        files.setdefault(f"{view}.yml", []).append(_indented(text, 4))
+    header = f"{_DBT_YAML_HEADER_PREFIX}{__version__}. Edit the LookML, not this file.\n"
+    return {
+        name: f"{header}version: 2\nknowledge:\n  datasets:\n" + "\n".join(datasets)
         for name, datasets in files.items()
     }
 
@@ -3005,7 +3095,9 @@ def write_dbt_yaml(directory: Path, files: dict[str, str]) -> list[Path]:
         if not path.is_file() or _file_id(path) in written:
             continue
         with path.open(encoding="utf-8", errors="replace") as file:
-            if not file.readline().startswith(_DBT_YAML_HEADER_PREFIX):
+            if not file.readline().startswith(
+                (_DBT_YAML_HEADER_PREFIX, _OLD_DBT_YAML_HEADER_PREFIX)
+            ):
                 continue
         path.unlink()
         removed.append(path)
@@ -3077,7 +3169,8 @@ def main() -> None:
     )
     args.out.mkdir(parents=True, exist_ok=True)
     if args.dbt_yaml:
-        for path in write_dbt_yaml(args.dbt_yaml, dbt_yaml(conversion.fragment, manifest)):
+        files = dbt_yaml(conversion.fragment, manifest, conversion.groups)
+        for path in write_dbt_yaml(args.dbt_yaml, files):
             print(f"Removed {path}, which this conversion no longer writes")
     else:
         (args.out / "fragment.json").write_text(json.dumps(conversion.fragment, indent=2))

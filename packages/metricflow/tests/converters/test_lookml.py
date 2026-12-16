@@ -16,6 +16,7 @@ import sqlglot
 import yaml
 from sqlglot import exp
 
+from metricflow_sql import __version__
 from metricflow_sql.compiler.catalog.cluster import Cluster
 from metricflow_sql.compiler.catalog.semantic import SemanticCatalog
 from metricflow_sql.compiler.compiler import Compiler
@@ -4708,7 +4709,7 @@ def test_a_measure_keeps_its_metric_where_its_value_can_t_carry_it(tmp_path: Pat
 
 
 def test_dbt_yaml_declares_the_same_datasets(conversion: Conversion) -> None:
-    files = dbt_yaml(conversion.fragment)
+    files = dbt_yaml(conversion.fragment, groups=conversion.groups)
 
     assert sorted(files) == [
         "account_facts.yml",
@@ -4716,7 +4717,7 @@ def test_dbt_yaml_declares_the_same_datasets(conversion: Conversion) -> None:
         "region_history.yml",
         "revenue.yml",
     ]
-    assert all(text.startswith("# Converted from the LookML with ") for text in files.values())
+    assert all(text.startswith("# Generated from the LookML by ") for text in files.values())
     # dbt reads schema files as YAML 1.1, as PyYAML does.
     documents = [yaml.safe_load(text) for text in files.values()]
     assert {document["version"] for document in documents} == {2}
@@ -4726,10 +4727,134 @@ def test_dbt_yaml_declares_the_same_datasets(conversion: Conversion) -> None:
     # The derived table's SQL is a block, and keeps the parameters dbt doesn't render.
     assert "sql: |" in files["revenue.yml"]
     assert "{{ since }}" in _member(datasets, "revenue")["source"]["sql"]
-    loader = Loader()
-    assert loader.load_dict({**conversion.fragment, "datasets": datasets}) == loader.load_dict(
-        conversion.fragment
+
+    # The same data, but for the empty lists and the calculations' order, which groups change.
+    def by_name(dataset: dict[str, Any]) -> dict[str, Any]:
+        calculations = sorted(dataset.get("calculations", []), key=lambda c: c["name"])
+        return {k: v for k, v in {**dataset, "calculations": calculations}.items() if v != []}
+
+    assert [by_name(d) for d in datasets] == [
+        by_name(d)
+        for name in files
+        for d in conversion.fragment["datasets"]
+        if f"{d['meta']['lookml']['view']}.yml" == name
+    ]
+
+
+def test_dbt_yaml_lays_out_sections_and_groups(tmp_path: Path) -> None:
+    (tmp_path / "shop.view.lkml").write_text(
+        """
+        view: orders {
+          sql_table_name: shop.orders ;;
+          dimension: id { primary_key: yes sql: ${TABLE}.id ;; }
+          dimension: user_id { hidden: yes sql: ${TABLE}.user_id ;; }
+          dimension: is_large { type: yesno sql: ${TABLE}.amount > 100 ;; }
+          dimension: status_upper { group_label: "Status" sql: UPPER(${TABLE}.status) ;; }
+          dimension: region_upper { group_label: "Region" sql: UPPER(${TABLE}.region) ;; }
+          dimension: status_lower { group_label: "Status\u0007 " sql: LOWER(${TABLE}.status) ;; }
+          measure: total_amount {
+            group_label: "Status" label: "Total Amount" type: sum sql: ${TABLE}.amount ;;
+          }
+        }
+        view: users {
+          sql_table_name: shop.users ;;
+          dimension: id { primary_key: yes sql: ${TABLE}.id ;; }
+        }
+        """
     )
+    (tmp_path / "shop.model.lkml").write_text(
+        """
+        include: "*.view"
+        explore: orders {
+          join: users { sql_on: ${orders.user_id} = ${users.id} ;; relationship: many_to_one }
+        }
+        """
+    )
+    conversion = convert(
+        tmp_path / "shop.model.lkml", [], user_attributes={}, connection="metricflow"
+    )
+
+    files = dbt_yaml(conversion.fragment, groups=conversion.groups)
+
+    header = f"# Generated from the LookML by metricflow-sql {__version__}. Edit the LookML, not this file.\n"
+    assert files["orders.yml"] == header + _ORDERS_YAML
+
+
+# The measure's hidden value is an aggregate too, and the measure's own group_label is ignored.
+# A group_label's unprintable characters and extra spaces are left out of its comment.
+_ORDERS_YAML = """\
+version: 2
+knowledge:
+  datasets:
+    - name: orders
+      meta:
+        lookml:
+          view: orders
+
+      # ── Keys ──────────────────────────────────
+      primary_key:
+        - id
+
+      # ── Relationships ─────────────────────────
+      relationships:
+        - name: users
+          target: users
+          key:
+            - name: id
+              expr: user_id
+          cardinality: many_to_one
+
+      # ── Source columns ────────────────────────
+      source:
+        location: shop.orders
+        columns:
+          - name: id
+          - name: user_id
+            meta:
+              hidden: true
+          - name: amount
+          - name: status
+          - name: region
+
+      # ── Calculations ──────────────────────────
+      calculations:
+        - name: is_large
+          expr: amount > 100
+
+        # Status
+        - name: status_upper
+          expr: UPPER(status)
+        - name: status_lower
+          expr: LOWER(status)
+
+        # Region
+        - name: region_upper
+          expr: UPPER(region)
+
+        # Aggregates
+        - name: total_amount_value
+          expr: amount
+          meta:
+            hidden: true
+        - name: total_amount
+          expr: COALESCE(SUM(amount), 0)
+          label: Total Amount
+"""
+
+
+def test_dbt_yaml_keeps_strings_and_keys_as_written() -> None:
+    # A block keeping its trailing blank lines would keep the blank line after its section too.
+    dataset = {
+        "name": "items",
+        "source": {"type": "sql", "sql": "SELECT 1\n\n"},
+        "unique_keys": [["order_id", "line"], [{"on": ":order_id = order_id"}, "line"]],
+        "calculations": [{"name": "c", "expr": "1"}],
+    }
+
+    text = dbt_yaml({"dialect": "bigquery", "datasets": [dataset]})["items.yml"]
+
+    assert "      unique_keys:\n        - [order_id, line]\n        - - 'on':" in text
+    assert yaml.safe_load(text)["knowledge"]["datasets"] == [dataset]
 
 
 def test_dbt_yaml_reads_the_manifest_s_relations_and_keeps_jinja_from_dbt() -> None:
@@ -4886,6 +5011,10 @@ def test_write_dbt_yaml_removes_only_the_files_an_earlier_conversion_wrote(
     tmp_path: Path,
 ) -> None:
     assert write_dbt_yaml(tmp_path, _files_for_views("orders", "plans")) == []
+    # An older converter's header.
+    (tmp_path / "accounts.yml").write_text(
+        "# Converted from the LookML with metricflow-sql 0.6.0, and edited here since.\n"
+    )
     (tmp_path / "schema.yml").write_text(
         "version: 2\n# Converted from the LookML with metricflow-sql\n"
     )
@@ -4893,7 +5022,7 @@ def test_write_dbt_yaml_removes_only_the_files_an_earlier_conversion_wrote(
 
     removed = write_dbt_yaml(tmp_path, _files_for_views("orders"))
 
-    assert removed == [tmp_path / "plans.yml"]
+    assert removed == [tmp_path / "accounts.yml", tmp_path / "plans.yml"]
     assert sorted(path.name for path in tmp_path.iterdir()) == [
         "notes.txt",
         "orders.yml",
