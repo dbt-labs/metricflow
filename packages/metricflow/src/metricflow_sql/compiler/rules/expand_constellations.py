@@ -39,7 +39,6 @@ from metricflow_sql.registry.registry import (
 )
 from metricflow_sql.server.errors import UserError
 from metricflow_sql.utils.sql import (
-    TO_ONE,
     column_path,
     group_all_keys,
     group_of_sets,
@@ -50,6 +49,7 @@ from metricflow_sql.utils.sql import (
     path_names,
     per_argument,
     ref_target,
+    reserve_name,
     table_scopes,
 )
 
@@ -63,8 +63,11 @@ class MissingRole(UserError, ValueError):
 # Query clauses that can't be compiled on constellations yet. HAVING, QUALIFY, DISTINCT,
 # ORDER BY, LIMIT and OFFSET never get here, since isolate_fragments moves them to an outer
 # query first.
-# - JOIN, but the planner's own, see ConstellationContext.joins, would be pushed down into every
-#   branch, like WHERE. It isn't built yet.
+# - JOIN other than INNER, LEFT and CROSS, and the JOIN of a CTE, see _check_join.
+
+# On a column of a source the query joins, e.g. `d.year` of `JOIN dates AS d`. In meta, as a
+# join's alias can be a role's name too.
+_JOINED = "joined"
 
 
 def _prefixed(column: exp.Column, name: exp.Identifier) -> exp.Expr:
@@ -153,9 +156,11 @@ class ConstellationContext:
     guard: Guard | None = None
     # The constellations the fields the query reads are from, as they're resolved.
     read_from: set[exp.Table] = field(default_factory=set)
-    # The planner's joins of subqueries, which each branch joins on the roles they read, e.g.
-    # the rows of a dataset a relationship to the constellation binds its roles from.
+    # The query's joins and the planner's joins of subqueries, which each branch joins on the
+    # roles they read, e.g. the rows of a dataset a relationship to the constellation binds its
+    # roles from.
     joins: list[exp.Join] = field(default_factory=list)
+    ctes: frozenset[str] = frozenset()
 
 
 class ExpandConstellationsRule:
@@ -180,6 +185,11 @@ class ExpandConstellationsRule:
     HAVING, ORDER BY and LIMIT were already moved to an outer query by isolate_fragments, which
     also selects any metric they use, so e.g. an ORDER BY metric's dataset joins like any other.
     An ORDER BY WITH FILL stays too, and each branch fills its own rows.
+
+    A JOIN of the query is made by every branch, like the WHERE: joining the stacked rows of the
+    facts is joining each fact's rows. Its ON reads roles, which each branch reads from its own
+    assignments, and the joined source's columns can be GROUP BY keys and filter the rows. When
+    it can repeat a fact's rows, the fact's dataset counts each once, by its key.
 
     For example, `SELECT item.category, AGG(store_return_rate) FROM universe GROUP BY 1` becomes
     return amounts per category from `store_returns`, full outer joined with sales per category
@@ -224,6 +234,7 @@ class ExpandConstellationsRule:
                 cluster=cluster,
                 dialect=dialect,
                 guard=guard,
+                ctes=frozenset(scope.cte_sources),
             )
             self._reach(constellation, ctx)
 
@@ -288,8 +299,13 @@ class ExpandConstellationsRule:
         branch.
         """
         ctx.joins = select.args.get("joins") or []
-        if not all(join.meta.get(TO_ONE) for join in ctx.joins):
-            self._fail(ctx, "Constellation queries don't support JOIN yet")
+        joined = {join.alias_or_name for join in ctx.joins}
+        for column in find_all_in_scope(select, exp.Column):
+            # qualify starts every path with its source, e.g. `u.item.sk` and `d.year`.
+            if path_names(column)[0].name in joined:
+                column.meta[_JOINED] = True
+        for join in ctx.joins:
+            self._check_join(join, ctx)
 
         ctx.keys = self._keys(select, ctx)
         condition = None
@@ -310,7 +326,10 @@ class ExpandConstellationsRule:
                 if (
                     paths
                     and not expr.find(exp.Query)
-                    and all(self._role_parts(path, ctx) is not None for path in paths)
+                    and all(
+                        self._role_parts(path, ctx) is not None or self._is_joined(path)
+                        for path in paths
+                    )
                 ):
                     parts = self._role_parts(expr, ctx)
                     name = (
@@ -397,18 +416,16 @@ class ExpandConstellationsRule:
         output_names = {
             projection.unalias(): projection.alias_or_name for projection in select.expressions
         }
-        joined = {join.alias_or_name for join in ctx.joins}
         keys: dict[exp.Expr, str] = {}
         for grouping in groupings:
             # A GROUP BY expression is computed by every branch, so it can only read roles, and
-            # the columns of the subqueries every branch joins.
+            # the columns of the sources every branch joins.
             paths = self._paths(grouping)
             if (
                 not paths
                 or grouping.find(exp.AggFunc, exp.Window, exp.Query)
                 or any(
-                    self._role_parts(path, ctx) is None
-                    and not (isinstance(path, exp.Column) and path.table in joined)
+                    self._role_parts(path, ctx) is None and not self._is_joined(path)
                     for path in paths
                 )
             ):
@@ -422,6 +439,47 @@ class ExpandConstellationsRule:
                 )
                 keys[grouping] = find_new_name(set(keys.values()), name)
         return keys
+
+    def _check_join(self, join: exp.Join, ctx: ConstellationContext) -> None:
+        # Every branch would return a RIGHT or FULL join's unmatched rows, once each. A dataset's
+        # query doesn't expand the source of a SEMI or ANTI join, or an ASOF join's
+        # MATCH_CONDITION. A NATURAL join that qualify didn't expand has no ON for a branch to
+        # translate, and POSITIONAL pairs rows by an order facts don't share.
+        if (
+            join.side not in ("", "LEFT")
+            or join.kind not in ("", "INNER", "OUTER", "CROSS")
+            or join.method
+        ):
+            self._fail(
+                ctx,
+                "Unsupported query - a constellation only supports INNER, LEFT and CROSS JOIN",
+                join,
+            )
+        source = join.this
+        # A branch reads a joined source by its alias, which a group of joins doesn't have.
+        if (
+            not isinstance(source, exp.Table | exp.Subquery)
+            or source.args.get("alias") is None
+            or source.args.get("joins")
+        ):
+            self._fail(
+                ctx,
+                "Unsupported query - a constellation can only JOIN tables and subqueries, "
+                "one at a time",
+                join,
+            )
+        # A branch is qualified on its own, without the query's WITH.
+        if any(table.name in ctx.ctes for table in source.find_all(exp.Table)):
+            self._fail(
+                ctx,
+                "Unsupported query - JOIN of a CTE on a constellation is not supported yet: "
+                "join its query as a subquery",
+                join,
+            )
+        if (on := join.args.get("on")) is not None:
+            self._check_condition(
+                on, "ON of a JOIN on a constellation can only use roles, not metrics", ctx
+            )
 
     def _expand_expr(self, expr: exp.Expr, ctx: ConstellationContext) -> exp.Expr:
         """
@@ -483,6 +541,13 @@ class ExpandConstellationsRule:
                         self._expand_metric(node.this, ctx)
                         return exp.null()
                     self._fail(ctx, "Metrics must be aggregated with AGG", node)
+                case exp.Column() if self._is_joined(node):
+                    # A PER's dimension, like a role in it.
+                    if in_per(node):
+                        return node
+                    self._fail(
+                        ctx, "Columns joined to a constellation must appear in GROUP BY", node
+                    )
                 case exp.Column():
                     self._fail(
                         ctx, "Constellation queries can only use roles and AGG(metric)", node
@@ -823,7 +888,10 @@ class ExpandConstellationsRule:
                     dims[dim] = internal_alias(taken, name)
                 elif (parts := self._role_parts(dim, ctx)) is not None:
                     dims[dim] = internal_alias(taken, "_".join(part.name for part in parts))
-                elif any(self._role_parts(path, ctx) is not None for path in self._paths(dim)):
+                elif any(
+                    self._role_parts(path, ctx) is not None or self._is_joined(path)
+                    for path in self._paths(dim)
+                ):
                     dims[dim] = internal_alias(taken, "_per_dimension")
                 else:
                     self._fail(ctx, "PER on a constellation can only use roles", dim)
@@ -980,7 +1048,7 @@ class ExpandConstellationsRule:
         """
         roles = {
             parts[0]
-            for expr in (*ctx.keys, condition)
+            for expr in (*ctx.keys, condition, *(join.args.get("on") for join in ctx.joins))
             if expr is not None
             for path in self._paths(expr)
             if (parts := self._role_parts(path, ctx)) is not None
@@ -1048,6 +1116,9 @@ class ExpandConstellationsRule:
             projections: list[exp.Expr], group: exp.Group | None, order: exp.Order | None = None
         ) -> exp.Select:
             table = exp.table_(dataset.this, db=dataset.args["db"], catalog=ctx.catalog)
+            alias = self._fact_alias(fact, ctx)
+            if alias != dataset.this:
+                table.set("alias", exp.TableAlias(this=alias.copy()))
             table.meta[TABLE_ARGUMENTS] = ctx.arguments
             if self._governed(ctx):
                 table.meta[GOVERNED] = True
@@ -1058,35 +1129,35 @@ class ExpandConstellationsRule:
                     table.meta[GROUP_FILTERED] = True
             branch = exp.select(*projections, copy=False).from_(table, copy=False)
             for join in ctx.joins:
-                on = join.args.get("on")
-                branch.join(
-                    join.this.copy(),
-                    on=self._translate(on.copy(), fact, ctx) if on is not None else exp.true(),
-                    join_type="INNER",
-                    copy=False,
-                )
+                # The copy keeps TO_ONE: a join that matches each of the constellation's rows at
+                # most once does the same to the fact's.
+                pushed = join.copy()
+                if (on := join.args.get("on")) is not None:
+                    pushed.set("on", self._translate(on, fact, ctx))
+                branch.append("joins", pushed)
             for rows in self._imported_rows(fact, ctx):
                 branch.where(rows, copy=False)
             if condition is not None:
                 branch.where(self._translate(condition, fact, ctx), copy=False)
             branch.set("group", group)
             branch.set("order", order)
+            if ctx.joins:
+                # What the fact assigns and aggregates is written by its dataset's names, which
+                # a joined source can have too.
+                for column in list(find_all_in_scope(branch, exp.Column)):
+                    if not column.meta.get(_JOINED):
+                        column.replace(_prefixed(column, alias))
             # ExpandDatasetsRule expects qualified SQL. Keys are named after the query's output
             # names, which can match a column of the dataset, so they mustn't be read as alias
             # references. Its aliases are normalized names, which normalizing again could
             # change, so they're quoted.
-            qualified = qualify(
+            return qualify(
                 quote_identifiers(branch, dialect=ctx.dialect),
                 schema=ctx.cluster,
                 dialect=ctx.dialect,
                 quote_identifiers=False,
                 expand_alias_refs=False,
             )
-            # The planner's joins match each of the fact's rows at most once, as they did the
-            # constellation's.
-            for join in qualified.args.get("joins") or []:
-                join.meta[TO_ONE] = True
-            return qualified
 
         def grouped(grouping_sets: list[tuple[str, ...]]) -> exp.Select:
             present = {name for grouping_set in grouping_sets for name in grouping_set}
@@ -1213,7 +1284,7 @@ class ExpandConstellationsRule:
                     return _replace(node, self._missing_role(role, path, ctx))
                 raise MissingRole(self._missing_role_message(node, role, fact, ctx))
             # The branch reads the dataset by its own name, not the fact's.
-            dataset = self._dataset(fact, ctx).this
+            dataset = self._fact_alias(fact, ctx)
             assigned = (
                 assignment.expr.transform(
                     lambda n: _prefixed(n, dataset) if isinstance(n, exp.Column) else n
@@ -1370,6 +1441,10 @@ class ExpandConstellationsRule:
             self._fail(ctx, f"Unknown dataset in metric: {self._sql(ctx, dataset)}")
         return dataset
 
+    def _fact_alias(self, fact: exp.Table, ctx: ConstellationContext) -> exp.Identifier:
+        taken = {join.alias_or_name.lower() for join in ctx.joins}
+        return reserve_name(self._dataset(fact, ctx).this, taken)
+
     def _role_parts(
         self, expr: exp.Expr, ctx: ConstellationContext
     ) -> tuple[exp.Identifier, ...] | None:
@@ -1379,7 +1454,7 @@ class ExpandConstellationsRule:
         For example, `customer.birth_year` gives `("customer", "birth_year")`, and a metric such
         as `store_sales_amount` gives None.
         """
-        if not isinstance(expr, exp.Column | exp.Dot):
+        if not isinstance(expr, exp.Column | exp.Dot) or self._is_joined(expr):
             return None
         # qualify writes role references as `universe.item.category`, so drop the alias.
         parts = list(path_names(expr))
@@ -1411,9 +1486,10 @@ class ExpandConstellationsRule:
         self, condition: exp.Expr, message: str, ctx: ConstellationContext
     ) -> None:
         """
-        Fails unless `condition` only reads roles, since it's translated into each branch. A
-        metric only has a value per key, after aggregating, and any other column, e.g. one of an
-        outer query, would be read from each branch's own dataset instead.
+        Fails unless `condition` only reads roles and the sources the query joins, since it's
+        translated into each branch. A metric only has a value per key, after aggregating, and
+        any other column, e.g. one of an outer query, would be read from each branch's own
+        dataset instead.
         """
         # A subquery that doesn't read the constellation's rows is pushed down as is, e.g.
         # `item.brand IN (SELECT brand FROM ...)`, and each branch runs its own copy.
@@ -1441,10 +1517,19 @@ class ExpandConstellationsRule:
                         path,
                     )
         invalid = find_in_scope(condition, exp.AggFunc, exp.Window) or next(
-            (path for path in self._paths(condition) if self._role_parts(path, ctx) is None), None
+            (
+                path
+                for path in self._paths(condition)
+                if self._role_parts(path, ctx) is None and not self._is_joined(path)
+            ),
+            None,
         )
         if invalid:
             self._fail(ctx, message, invalid)
+
+    @staticmethod
+    def _is_joined(path: exp.Expr) -> bool:
+        return any(column.meta.get(_JOINED) for column in path.find_all(exp.Column))
 
     @staticmethod
     def _is_outer(path: exp.Expr, ctx: ConstellationContext) -> bool:

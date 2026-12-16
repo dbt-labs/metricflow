@@ -11,6 +11,7 @@ from sqlglot.optimizer.scope import Scope, find_all_in_scope, traverse_scope
 from metricflow_sql.compiler.catalog.cluster import Cluster
 from metricflow_sql.utils.sql import (
     column_references,
+    conjuncts,
     internal_alias,
     is_aggregate,
     is_shadowed,
@@ -37,6 +38,7 @@ def nest_joined_sources(
         select = scope.expression
         if not isinstance(select, exp.Select):
             continue
+        _lead_with_constellation(select, scope, cluster)
         nested = [
             (table, kind)
             for table, direct in _joined_tables(select)
@@ -55,6 +57,75 @@ def nest_joined_sources(
         for table, kind in nested:
             _nest(table, kind, reads[table.alias_or_name], dialect)
     return expression
+
+
+def _lead_with_constellation(select: exp.Select, scope: Scope, cluster: Cluster) -> None:
+    """
+    Moves the joined constellation whose metrics the query aggregates first in FROM, where its
+    own query counts its rows, when every join up to it is an inner one: those join the same
+    rows in any order.
+
+        FROM calendar AS c JOIN sales AS s ON s.day = c.day
+        =>
+        FROM sales AS s JOIN calendar AS c ON s.day = c.day
+    """
+    from_ = select.args.get("from_")
+    joins = cast(list[exp.Join], select.args.get("joins") or [])
+    if from_ is None or not joins:
+        return
+    root = from_.this
+    aggregated: set[str] = set()
+    for read in column_references(select):
+        head = (reference_path(read) or path_names(read))[0].name
+        if isinstance(read.find_ancestor(exp.Agg, exp.Select), exp.Agg) and not is_shadowed(
+            read, head, select
+        ):
+            aggregated.add(head)
+    found = [
+        index
+        for index, join in enumerate(joins)
+        if isinstance(table := join.this, exp.Table)
+        and table.alias_or_name in aggregated
+        and table.name not in scope.cte_sources
+        and cluster.get_constellation(table) is not None
+    ]
+    # Only one constellation's query can count its rows.
+    if len(found) != 1:
+        return
+    index = found[0]
+    before, lead = joins[:index], joins[index]
+    if any(
+        join.side
+        or join.kind not in ("", "INNER", "CROSS")
+        or join.method
+        or join.args.get("using")
+        for join in (*before, lead)
+    ):
+        return
+
+    # An ON can only read the sources before it, so each term of the constellation's goes to the
+    # join of the last source it reads, in the new order.
+    position = {root.alias_or_name: 0}
+    position.update({join.alias_or_name: n for n, join in enumerate(before, start=1)})
+    terms: dict[int, list[exp.Expr]] = defaultdict(list)
+    on = lead.args.get("on")
+    for term in conjuncts(on) if on is not None else []:
+        last = max((position.get(name, 0) for name in exp.column_table_names(term)), default=0)
+        terms[last].append(term)
+    constellation = lead.this
+    from_.set("this", constellation)
+    lead.set("this", root)
+    for n, join in enumerate((lead, *before)):
+        kept = None if join is lead else join.args.get("on")
+        if kept is not None or terms[n]:
+            join.set("on", exp.and_(kept, *terms[n], copy=False))
+            if join.kind == "CROSS":
+                join.set("kind", None)
+        else:
+            # A comma binds after the joins that follow it, whose ON can read the constellation.
+            join.set("on", None)
+            join.set("kind", "CROSS")
+    select.set("joins", [lead, *before, *joins[index + 1 :]])
 
 
 def _reference(path: tuple[exp.Identifier, ...]) -> exp.Column | exp.Dot:
@@ -107,11 +178,12 @@ def _nested_kind(
         return None
     from_ = select.args.get("from_")
     root = from_.this if from_ is not None else None
+    # A constellation's branches make the join as queries of its facts' datasets.
     expands_joins = (
         direct
         and isinstance(root, exp.Table)
         and root.name not in scope.cte_sources
-        and cluster.get_dataset(root) is not None
+        and (cluster.get_dataset(root) is not None or cluster.get_constellation(root) is not None)
     )
     return None if expands_joins else "dataset"
 

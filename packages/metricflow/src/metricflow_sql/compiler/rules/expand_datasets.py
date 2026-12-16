@@ -2277,6 +2277,7 @@ class ExpandDatasetsRule:
         rows_join = exp.Join(
             this=rows.subquery(rows_alias, copy=False),
             on=exp.and_(*matches, copy=False) if matches else exp.true(),
+            kind="INNER",
         )
         # Each of the rows is a group and the values it binds, which a row matches at most once.
         rows_join.meta[TO_ONE] = True
