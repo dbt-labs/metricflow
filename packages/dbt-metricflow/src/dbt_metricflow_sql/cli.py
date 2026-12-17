@@ -58,6 +58,7 @@ from dbt.contracts.graph.manifest import Manifest
 from dbt.events.logging import setup_event_logger
 from dbt.exceptions import DbtProjectError
 from dbt.flags import set_flags
+from dbt.tracking import initialize_from_flags
 from dbt_common.clients.system import get_env
 from dbt_common.context import set_invocation_context
 from dbt_common.exceptions import DbtRuntimeError
@@ -458,7 +459,9 @@ def _load_project_config(dbt_args: Sequence[str]) -> Project:
 def _preflight(dbt_args: Sequence[str]) -> Flags:
     """
     The flags of `dbt parse` with `dbt_args`, set up as dbt's preflight sets them first, with the
-    environment `env_var()` reads, and its event logger, quiet but for errors.
+    environment `env_var()` reads, its event logger, quiet but for errors, and its tracking user,
+    which holds the `run_started_at` the project's config may read. Nothing is tracked: that's
+    `track_run`'s, which this doesn't start.
     """
     args = ["parse", "--quiet", *dbt_args]
     context = cli.make_context(cli.name, list(args))
@@ -468,6 +471,7 @@ def _preflight(dbt_args: Sequence[str]) -> Flags:
     set_invocation_context(get_env())
     set_flags(flags)
     setup_event_logger(flags)
+    initialize_from_flags(flags.SEND_ANONYMOUS_USAGE_STATS, flags.PROFILES_DIR)
     return flags
 
 

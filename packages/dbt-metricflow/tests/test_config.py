@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 import pytest
+from dbt import tracking
 
 from tests.utils import copy_project
 
@@ -819,6 +820,28 @@ def test_status_without_profiles_yml_reports_the_environment_unknown(
     assert result["profile"] == {"name": "prod", "source": "--profile"}
     assert result["environment"] is None
     assert "environment_unknown" in [gap["code"] for gap in result["gaps"]]
+
+
+def test_the_project_config_can_use_run_started_at(
+    capsys: pytest.CaptureFixture[str],
+    project: Path,
+    cloud: _StandInCloud,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # As dbt's preflight sets it, though no earlier `dbt` invocation in the process has.
+    monkeypatch.setattr(tracking, "active_user", None)
+    config = project / "dbt_project.yml"
+    config.write_text(
+        config.read_text()
+        + "models:\n"
+        + "  shop:\n"
+        + '    +begin: "{{ (run_started_at - modules.datetime.timedelta(hours=48))'
+        + ".strftime('%Y-%m-%d') }}\"\n"
+    )
+
+    run = _config(capsys, project, cloud, "profiles", "list")
+
+    assert run.code == 0, run.document
 
 
 def test_a_missing_target_still_fails(
