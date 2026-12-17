@@ -4,6 +4,7 @@ import logging
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import NoReturn, cast
 
 from sqlglot import Expr, exp
@@ -12,7 +13,7 @@ from sqlglot.errors import OptimizeError, SchemaError
 from sqlglot.optimizer.annotate_types import annotate_types
 from sqlglot.optimizer.helpers import projection_has_aggregate
 from sqlglot.optimizer.optimize_joins import other_table_names
-from sqlglot.optimizer.scope import find_all_in_scope
+from sqlglot.optimizer.scope import Scope, find_all_in_scope, find_in_scope
 from sqlglot.optimizer.simplify import simplify, simplify_parens
 
 from metricflow_sql.compiler.catalog.cluster import Cluster
@@ -74,8 +75,11 @@ from metricflow_sql.utils.sql import (
     column_references,
     conjuncts,
     group_all_keys,
+    group_of_sets,
+    grouping_weights,
     in_per,
     internal_alias,
+    is_aggregate,
     is_aggregate_expression,
     is_shadowed,
     is_window_function,
@@ -85,6 +89,7 @@ from metricflow_sql.utils.sql import (
     ref_target,
     reserve_name,
     table_scopes,
+    typed_null,
 )
 
 logger = logging.getLogger(__name__)
@@ -330,6 +335,8 @@ class ExpandContext:
     constellation_joins: dict[
         tuple[str, exp.Identifier, exp.Expr | None, tuple[exp.Expr, ...]], ConstellationJoin
     ] = field(default_factory=dict)
+    # Whether the query's joins were warned of, by the select of another of its grouping sets.
+    warned_joins: bool = False
 
 
 @dataclass
@@ -374,44 +381,16 @@ class ExpandDatasetsRule:
         warehouse: WarehouseDefaults | None = None,
     ) -> Expr:
         for scope, select, table in table_scopes(expression):
-            registry_and_dataset = cluster.get_dataset(table)
-            if not registry_and_dataset:
+            if not cluster.get_dataset(table):
                 continue
-            registry, dataset = registry_and_dataset
-
-            ctx = ExpandContext(
-                registry=registry,
-                dataset=dataset,
-                alias=table.alias_or_name,
-                root_alias=table.alias_or_name,
-                dialect=dialect,
-                arguments=table.meta.get(TABLE_ARGUMENTS, {}),
-                guard=guard,
-                warehouse=warehouse,
-                expand=expand,
-                query=select,
+            context = partial(
+                self._root_context, scope, table, cluster, expand, dialect, guard, warehouse
             )
-            if table.meta.get(GOVERNED):
-                ctx.governed.add(ctx.root_alias)
-            if (catalog := table.args.get("catalog")) is not None:
-                ctx.catalogs[ctx.root_alias] = catalog
-            for alias, (_, source) in scope.selected_sources.items():
-                ctx.used_aliases.add(alias)
-                if isinstance(source, exp.Table) and not source.meta.get(FINAL):
-                    if source.meta_get(GROUP_FILTERED):
-                        ctx.group_filtered.add(alias)
-                    joined = cluster.get_dataset(source)
-                    if joined:
-                        ctx.datasets_by_alias[alias] = joined
-                        ctx.arguments_by_alias[alias] = source.meta.get(TABLE_ARGUMENTS, {})
-                        if (catalog := source.args.get("catalog")) is not None:
-                            ctx.catalogs[alias] = catalog
+            ctx = context(select)
             if guard is not None:
-                for alias, (_, read) in ctx.datasets_by_alias.items():
-                    self._read_dataset(ctx, read, alias)
                 guard.check_scope(select, set(ctx.datasets_by_alias))
 
-            query = self._expand_scope(select, ctx)
+            query = self._expand_sets(select, ctx, context)
 
             scope.expression.replace(query)
 
@@ -419,6 +398,128 @@ class ExpandDatasetsRule:
                 return query
 
         return expression
+
+    def _root_context(
+        self,
+        scope: Scope,
+        table: exp.Table,
+        cluster: Cluster,
+        expand: Callable[[exp.Query], exp.Query],
+        dialect: DialectType,
+        guard: Guard | None,
+        warehouse: WarehouseDefaults | None,
+        select: exp.Select,
+    ) -> ExpandContext:
+        """The context of expanding select, the query of scope, whose FROM is table."""
+        registry_and_dataset = cluster.get_dataset(table)
+        assert registry_and_dataset is not None
+        registry, dataset = registry_and_dataset
+        ctx = ExpandContext(
+            registry=registry,
+            dataset=dataset,
+            alias=table.alias_or_name,
+            root_alias=table.alias_or_name,
+            dialect=dialect,
+            arguments=table.meta.get(TABLE_ARGUMENTS, {}),
+            guard=guard,
+            warehouse=warehouse,
+            expand=expand,
+            query=select,
+        )
+        if table.meta.get(GOVERNED):
+            ctx.governed.add(ctx.root_alias)
+        if (catalog := table.args.get("catalog")) is not None:
+            ctx.catalogs[ctx.root_alias] = catalog
+        for alias, (_, source) in scope.selected_sources.items():
+            ctx.used_aliases.add(alias)
+            if isinstance(source, exp.Table) and not source.meta.get(FINAL):
+                if source.meta_get(GROUP_FILTERED):
+                    ctx.group_filtered.add(alias)
+                joined = cluster.get_dataset(source)
+                if joined:
+                    ctx.datasets_by_alias[alias] = joined
+                    ctx.arguments_by_alias[alias] = source.meta.get(TABLE_ARGUMENTS, {})
+                    if (catalog := source.args.get("catalog")) is not None:
+                        ctx.catalogs[alias] = catalog
+        if guard is not None:
+            for alias, (_, read) in ctx.datasets_by_alias.items():
+                self._read_dataset(ctx, read, alias)
+        return ctx
+
+    def _expand_sets(
+        self,
+        select: exp.Select,
+        ctx: ExpandContext,
+        context: Callable[[exp.Select], ExpandContext],
+    ) -> exp.Query:
+        """
+        Expands select, whose context is ctx. When its grouping sets group two of its groupings by
+        one expression, e.g. a field and a calculation of it, GROUPING SETS can't tell them
+        apart: a set with one of them and not the other would group by both. Then each set is a
+        select of its own, expanded in its own context, and their rows are the query's.
+        """
+        group = select.args.get("group")
+        sets = normalize_group(group) if group is not None else []
+        if len(sets) < 2:
+            return self._expand_scope(select, ctx)
+        # A position, e.g. ROLLUP (1, 2), is its projection's.
+        sets = [
+            tuple(
+                select.expressions[int(grouping.name) - 1].unalias()
+                if grouping.is_int and 0 < int(grouping.name) <= len(select.expressions)
+                else grouping
+                for grouping in grouping_set
+            )
+            for grouping_set in sets
+        ]
+        apart = context(select)
+        expanded = {
+            grouping: self._expand_expr(grouping.copy(), apart)
+            for grouping_set in sets
+            for grouping in grouping_set
+        }
+        # Only a set with one of them, and not the other, tells them apart.
+        if not any(
+            expanded[grouping] in {expanded[member] for member in grouping_set}
+            for grouping_set in sets
+            for grouping in expanded
+            if grouping not in grouping_set
+        ):
+            return self._expand_scope(select, ctx)
+        # Each select's would see its own rows, not the query's.
+        if select.args.get("order") is not None or any(
+            find_in_scope(projection, exp.Window) for projection in select.expressions
+        ):
+            self._fail(
+                ctx,
+                "Unsupported query - a window or WITH FILL on a query whose grouping sets group "
+                "two of its fields by one expression",
+            )
+        nulls = {
+            grouping: typed_null(
+                annotate_types(value, dialect=ctx.dialect, overwrite_types=False).type
+            )
+            for grouping, value in expanded.items()
+        }
+        with_ = select.args.pop("with_", None)
+        parts: list[exp.Query] = []
+        warned = False
+        for grouping_set in sets:
+            part = _set_apart(select, grouping_set, nulls)
+            if part.args.get("from_"):
+                own = context(part)
+                own.warned_joins = warned
+                parts.append(self._expand_scope(part, own))
+                warned = True
+            else:
+                parts.append(part)
+        query: exp.Query = exp.union(*parts, distinct=False, copy=False)
+        query.set("with_", with_)
+        # SQL reads `a UNION (b UNION ALL c)` written without its parentheses as `(a UNION b) UNION
+        # ALL c`.
+        if isinstance(select.parent, exp.SetOperation):
+            query = exp.Subquery(this=query)
+        return query
 
     @classmethod
     def read(
@@ -1220,6 +1321,8 @@ class ExpandDatasetsRule:
         alias: str,
         joined: tuple[Registry, DatasetProxy],
     ) -> None:
+        if ctx.warned_joins:
+            return
         joined_registry, joined_dataset = joined
         on = join.args.get("on")
         actual_terms = self._join_terms(on.copy(), ctx.dialect) if on is not None else set()
@@ -3303,6 +3406,45 @@ class ExpandDatasetsRule:
             return node
 
         return on.transform(bind)
+
+
+def _set_apart(
+    select: exp.Select, grouping_set: tuple[exp.Expr, ...], nulls: dict[exp.Expr, exp.Expr]
+) -> exp.Select:
+    """
+    The select of grouping_set alone, one of select's sets, whose groupings are the keys of
+    nulls: the others are their NULL, there and in subqueries, and GROUPING and GROUPING_ID
+    are the literal of their membership. Without groupings or aggregates, its one row needs no rows to read.
+    """
+    absent = {grouping: null for grouping, null in nulls.items() if grouping not in grouping_set}
+
+    def roll_up(node: exp.Expr, outer: bool) -> exp.Expr:
+        if outer and isinstance(node, exp.Grouping | exp.GroupingId):
+            bits = [int(arg not in grouping_set) for arg in node.expressions]
+            weights = grouping_weights(len(bits))
+            return exp.Literal.number(sum(b * w for b, w in zip(bits, weights, strict=True)))
+        # A grouping the set has is its value, whatever it reads.
+        if node in grouping_set:
+            return node
+        if node in absent and not any(
+            is_shadowed(column, column.table, part) for column in node.find_all(exp.Column)
+        ):
+            return absent[node].copy()
+        # What the query's aggregate reads is each row's.
+        if outer and (is_aggregate(node) or isinstance(node, exp.AggFunc)):
+            return node
+        for child in list(node.iter_expressions()):
+            if (rolled := roll_up(child, outer and not isinstance(child, exp.Query))) is not child:
+                child.replace(rolled)
+        return node
+
+    part = select.copy()
+    for projection in part.expressions:
+        roll_up(projection, True)
+    if not grouping_set and not any(map(projection_has_aggregate, part.expressions)):
+        return exp.select(*part.expressions, copy=False)
+    part.set("group", group_of_sets([tuple(grouping.copy() for grouping in grouping_set)]))
+    return part
 
 
 def _starts_with(names: Sequence[exp.Identifier], prefix: Sequence[exp.Identifier]) -> bool:

@@ -323,16 +323,33 @@ def grouping_weights(count: int) -> list[int]:
 
 
 def grouping_id_expression(expressions: list[exp.Expr]) -> exp.Expr:
+    return grouping_bits([exp.func("GROUPING", expression) for expression in expressions])
+
+
+def grouping_bits(bits: list[exp.Expr]) -> exp.Expr:
+    """
+    The number whose binary digits are `bits`, the first the most significant, as GROUPING of
+    several expressions is of each one's GROUPING.
+    """
     result: exp.Expr | None = None
-    weights = grouping_weights(len(expressions))
-    for expression, weight in zip(expressions, weights, strict=True):
-        term: exp.Expr = exp.func("GROUPING", expression)
-        if weight != 1:
-            term = exp.Mul(this=term, expression=exp.Literal.number(weight))
+    weights = grouping_weights(len(bits))
+    for bit, weight in zip(bits, weights, strict=True):
+        term = bit if weight == 1 else exp.Mul(this=bit, expression=exp.Literal.number(weight))
         result = term if result is None else exp.Add(this=result, expression=term)
     if result is None:
         raise ValueError("GROUPING ID requires at least one expression")
     return result
+
+
+def typed_null(datatype: exp.DataType | None) -> exp.Expr:
+    """
+    A NULL of datatype, when it's known and a warehouse can cast a NULL to it: PostgreSQL reads
+    two untyped NULLs stacked before a value as text, and the UNION fails, and a function can't
+    choose its overload for one.
+    """
+    if datatype is None or datatype.is_type(exp.DType.UNKNOWN, *exp.DataType.NESTED_TYPES):
+        return exp.null()
+    return exp.Cast(this=exp.null(), to=datatype.copy())
 
 
 def is_window_function(node: exp.Expr) -> bool:

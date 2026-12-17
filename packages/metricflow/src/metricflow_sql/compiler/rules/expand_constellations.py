@@ -42,6 +42,7 @@ from metricflow_sql.utils.sql import (
     column_path,
     group_all_keys,
     group_of_sets,
+    grouping_bits,
     in_per,
     internal_alias,
     is_window_function,
@@ -51,6 +52,7 @@ from metricflow_sql.utils.sql import (
     ref_target,
     reserve_name,
     table_scopes,
+    typed_null,
 )
 
 logger = logging.getLogger(__name__)
@@ -141,6 +143,12 @@ class ConstellationContext:
     # output them as, e.g. `item.category` -> `item_category`. Matched structurally, since
     # qualify writes every use of a GROUP BY expression the same way.
     keys: dict[exp.Expr, str] = field(default_factory=dict)
+    # The grouping sets of a GROUP BY with ROLLUP, CUBE or GROUPING SETS, by key name, which each
+    # branch groups by, or None for a plain GROUP BY.
+    grouping_sets: list[tuple[str, ...]] | None = None
+    # The column each branch outputs GROUPING of a key as, for the keys a grouping set rolls up.
+    # The join matches on them too, so a rolled up NULL and a real NULL are different keys.
+    grouping_columns: dict[str, str] = field(default_factory=dict)
     # Keyed by (fact, aggregate, filter), so an aggregate shared by several metrics is
     # computed once.
     leaves: dict[tuple[exp.Table, exp.Expr, exp.Expr | None], Leaf] = field(default_factory=dict)
@@ -190,6 +198,12 @@ class ExpandConstellationsRule:
     facts is joining each fact's rows. Its ON reads roles, which each branch reads from its own
     assignments, and the joined source's columns can be GROUP BY keys and filter the rows. When
     it can repeat a fact's rows, the fact's dataset counts each once, by its key.
+
+    With ROLLUP, CUBE or GROUPING SETS, each branch groups by the grouping sets itself, so every
+    set's aggregates are computed from the dataset's rows, not summed from finer ones, which a
+    distinct count's total needs. A branch then has a row per key and grouping set, and a rolled
+    up key is NULL like a real NULL, so each branch also outputs GROUPING of the keys some set
+    rolls up, and the join matches on those too. A query's GROUPING(...) reads them.
 
     For example, `SELECT item.category, AGG(store_return_rate) FROM universe GROUP BY 1` becomes
     return amounts per category from `store_returns`, full outer joined with sales per category
@@ -307,7 +321,7 @@ class ExpandConstellationsRule:
         for join in ctx.joins:
             self._check_join(join, ctx)
 
-        ctx.keys = self._keys(select, ctx)
+        ctx.keys, ctx.grouping_sets, ctx.grouping_columns = self._group(select, ctx)
         condition = None
         if isinstance(where := select.args.get("where"), exp.Where):
             condition = where.this
@@ -351,6 +365,12 @@ class ExpandConstellationsRule:
         ctx.order = self._order(select, ctx)
         if ctx.order and (collapse or ctx.stack):
             self._fail(ctx, "Unsupported query - WITH FILL on a constellation query with PER")
+        if ctx.order and ctx.grouping_sets is not None:
+            self._fail(
+                ctx,
+                "Unsupported query - WITH FILL on a constellation query with GROUPING SETS, "
+                "CUBE or ROLLUP",
+            )
         if ctx.leaves:
             facts = list(dict.fromkeys(leaf.fact for leaf in ctx.leaves.values()))
         elif ctx.keys:
@@ -389,7 +409,9 @@ class ExpandConstellationsRule:
                 self._fail(ctx, "Unsupported query - GROUP BY must include the WITH FILL key", key)
         return keys
 
-    def _keys(self, select: exp.Select, ctx: ConstellationContext) -> dict[exp.Expr, str]:
+    def _group(
+        self, select: exp.Select, ctx: ConstellationContext
+    ) -> tuple[dict[exp.Expr, str], list[tuple[str, ...]] | None, dict[str, str]]:
         """
         Returns the query's GROUP BY expressions, mapped to their column names.
 
@@ -397,21 +419,30 @@ class ExpandConstellationsRule:
         `SELECT item.category, customer.birth_year // 10 * 10 AS decade ... GROUP BY 1, 2` gives
         `{item.category: "item_category", customer.birth_year // 10 * 10: "decade"}`.
         GROUP BY ALL groups by every projection that doesn't aggregate.
+
+        With ROLLUP, CUBE or GROUPING SETS, the keys are those of every grouping set, and it also
+        returns the grouping sets, by key name, and the column of GROUPING of each key a set rolls
+        up; else None and none. Each branch then groups by the grouping sets itself, so each set's
+        aggregates are computed from the rows, e.g. a distinct count's total counts each value once.
         """
         if not isinstance(group := select.args.get("group"), exp.Group):
-            return {}
-        # TODO: support ROLLUP, CUBE and GROUPING SETS. A branch then has one row per key and
-        # grouping set, so a rolled up NULL and a real NULL share a key and the join mixes them
-        # up. It needs GROUPING() carried as part of the key.
-        grouping_sets = normalize_group(group)
-        if len(grouping_sets) != 1:
-            self._fail(
-                ctx, "GROUPING SETS, CUBE and ROLLUP are not supported on constellations yet"
+            return {}, None, {}
+        projections = [projection.unalias() for projection in select.expressions]
+        # qualify reads a number as a projection's position only at the top of a GROUP BY, not in
+        # ROLLUP, CUBE or GROUPING SETS.
+        grouping_sets = [
+            tuple(
+                projections[int(g.name) - 1]
+                if g.is_int and 0 < int(g.name) <= len(projections)
+                else g
+                for g in grouping_set
             )
-        groupings = grouping_sets[0]
+            for grouping_set in normalize_group(group)
+        ]
+        groupings = tuple(dict.fromkeys(g for grouping_set in grouping_sets for g in grouping_set))
         # A bare GROUP BY ALL; with expressions, ALL is just the default quantifier.
         if group.args.get("all") and not groupings:
-            groupings = tuple(select.expressions[i].unalias() for i in group_all_keys(select))
+            groupings = tuple(projections[i] for i in group_all_keys(select))
 
         output_names = {
             projection.unalias(): projection.alias_or_name for projection in select.expressions
@@ -438,7 +469,27 @@ class ExpandConstellationsRule:
                     else output_names.get(grouping, "key")
                 )
                 keys[grouping] = find_new_name(set(keys.values()), name)
-        return keys
+
+        # SQL repeats the rows of a set listed twice, e.g. by `GROUP BY a, ROLLUP (a)`, but the
+        # join of several branches would merge them, so unlike SQL, each set is grouped once.
+        sets = list(
+            dict.fromkeys(
+                tuple(dict.fromkeys(keys[g] for g in grouping_set))
+                for grouping_set in grouping_sets
+            )
+        )
+        if len(sets) == 1:
+            return keys, None, {}
+        taken = set(keys.values())
+        return (
+            keys,
+            sets,
+            {
+                name: internal_alias(taken, f"_grouping_{name}")
+                for name in keys.values()
+                if any(name not in grouping_set for grouping_set in sets)
+            },
+        )
 
     def _check_join(self, join: exp.Join, ctx: ConstellationContext) -> None:
         # Every branch would return a RIGHT or FULL join's unmatched rows, once each. A dataset's
@@ -489,12 +540,13 @@ class ExpandConstellationsRule:
             customer.birth_year // 10     ->  decade (for `customer.birth_year // 10 AS decade`)
             AGG(store_return_rate)        ->  return_amount / sales_amount
             100 * AGG(store_return_rate)  ->  100 * (return_amount / sales_amount)
+            GROUPING(item.category)       ->  _grouping_item_category
         """
         # Any other aggregate or window would run over the joined rows, not the datasets' rows.
         # A PER collapse is expanded in a branch or over the join, with whatever the PER holds.
         for node in find_all_in_scope(expr, exp.AggFunc, exp.Window):
             if not (
-                isinstance(node, exp.Agg)
+                isinstance(node, exp.Agg | exp.Grouping | exp.GroupingId)
                 or (isinstance(node, exp.AggFunc) and per_argument(node) is not None)
                 or node.find_ancestor(exp.Per) is not None
             ):
@@ -524,6 +576,8 @@ class ExpandConstellationsRule:
                     )
                 case exp.Filter():
                     self._fail(ctx, "FILTER on a constellation must be on AGG(metric)", node)
+                case exp.Grouping() | exp.GroupingId():
+                    return _replace(node, self._grouping(node, ctx))
                 # A FILTER's subqueries were checked with its condition above.
                 case exp.Query():
                     self._fail(ctx, "Subqueries are not supported on constellations yet", node)
@@ -555,6 +609,22 @@ class ExpandConstellationsRule:
             return node
 
         return expr.copy().transform(rewrite, copy=False)
+
+    def _grouping(
+        self, grouping: exp.Grouping | exp.GroupingId, ctx: ConstellationContext
+    ) -> exp.Expr:
+        """
+        GROUPING over the joined rows, from each key's GROUPING column, or 0 for a key every
+        grouping set has, e.g. GROUPING(item.category, day) gives
+        `_grouping_item_category * 2 + _grouping_day`.
+        """
+        bits: list[exp.Expr] = []
+        for key in grouping.expressions:
+            if (name := ctx.keys.get(key)) is None:
+                self._fail(ctx, "GROUPING on a constellation must reference GROUP BY keys", key)
+            column = ctx.grouping_columns.get(name)
+            bits.append(exp.column(column, ctx.alias) if column else exp.Literal.number(0))
+        return grouping_bits(bits)
 
     def _expand_metric(
         self,
@@ -777,6 +847,12 @@ class ExpandConstellationsRule:
             for node in find_all_in_scope(projection, exp.AggFunc):
                 if per_argument(node) is None:
                     continue
+                if ctx.grouping_sets is not None:
+                    self._fail(
+                        ctx,
+                        "PER with GROUPING SETS, CUBE or ROLLUP is not supported on constellations "
+                        "yet",
+                    )
                 read = [
                     by_name[name]
                     for column in find_all_in_scope(node, exp.Column)
@@ -973,7 +1049,11 @@ class ExpandConstellationsRule:
         self._dataset(fact, ctx)
         leaf_key = (fact, expr, condition)
         if (leaf := ctx.leaves.get(leaf_key)) is None:
-            taken = {*ctx.keys.values(), *(other.name for other in ctx.leaves.values())}
+            taken = {
+                *ctx.keys.values(),
+                *ctx.grouping_columns.values(),
+                *(other.name for other in ctx.leaves.values()),
+            }
             leaf = Leaf(fact=fact, expr=expr, name=find_new_name(taken, name), condition=condition)
             ctx.leaves[leaf_key] = leaf
         return exp.column(leaf.name, ctx.alias)
@@ -984,16 +1064,21 @@ class ExpandConstellationsRule:
         """
         Builds one branch per fact and joins them on the keys (step 2 in the class docstring).
 
-        The result outputs each key once, taken from whichever branch has it, and each leaf from
-        the branch that computes it.
+        The result outputs each key and GROUPING column once, taken from whichever branch has
+        it, and each leaf from the branch that computes it.
         """
         branch_names = self._branch_names(facts)
         branches = [
-            self._branch(fact, condition, ctx).subquery(branch_names[fact], copy=False)
+            self._branch(
+                fact, condition, ctx, sets=ctx.grouping_sets, grouping=ctx.grouping_columns
+            ).subquery(branch_names[fact], copy=False)
             for fact in facts
         ]
         names = list(branch_names.values())
-        keys = {name: self._coalesce(name, names) for name in ctx.keys.values()}
+        keys = {
+            name: self._coalesce(name, names)
+            for name in (*ctx.keys.values(), *ctx.grouping_columns.values())
+        }
         # A NULL key is a proper group, e.g. sales with no customer, but `=` never matches NULL,
         # so with several branches it comes out as one row per branch. Grouping by the keys merges
         # them into one, like GROUP BY does, and MAX picks each column's only non-NULL value.
@@ -1082,11 +1167,12 @@ class ExpandConstellationsRule:
         For example, `store_sales` by `item.category` gives the sales amount per item category,
         with the category read through `store_sales`' own assignment for the `item` role.
 
-        A collapse over the branches asks for its own dims by name, the keys and the
-        per_columns, grouped by the grouping sets of their names, and for GROUPING of some of
-        them, named by grouping. A dim in none of the sets is NULL, with GROUPING 1. A dim the
-        dataset assigns as a constant can't be grouped by, so its GROUPING is the literal of its
-        membership, and when that differs between the sets, each set is its own select.
+        A query with grouping sets, or a collapse over the branches, asks for its own dims by
+        name, the keys and any per_columns, grouped by the grouping sets of their names, and
+        for GROUPING of some of them, named by grouping. A dim in none of the sets is NULL, with
+        GROUPING 1. A dim the dataset assigns as a constant can't be grouped by, so its GROUPING
+        is the literal of its membership, and when that differs between the sets, each set is its
+        own select, whose GROUPING is always a literal.
         """
         if dims is None:
             dims = {name: expr for expr, name in ctx.keys.items()}
@@ -1151,30 +1237,50 @@ class ExpandConstellationsRule:
             # names, which can match a column of the dataset, so they mustn't be read as alias
             # references. Its aliases are normalized names, which normalizing again could
             # change, so they're quoted.
-            return qualify(
+            qualified = qualify(
                 quote_identifiers(branch, dialect=ctx.dialect),
                 schema=ctx.cluster,
                 dialect=ctx.dialect,
                 quote_identifiers=False,
                 expand_alias_refs=False,
             )
+            # Without leaves or a GROUP BY, e.g. just `'store' AS sales_channel`, the branch has a
+            # row per row of the dataset, which the join would multiply by every other branch's
+            # rows. The DISTINCT goes outside, since ExpandDatasetsRule rebuilds the dataset's
+            # select without it.
+            if ctx.leaves or ctx.stack or group is not None:
+                return qualified
+            return (
+                exp.select("*")
+                .from_(qualified.subquery(fact.name, copy=False), copy=False)
+                .distinct()
+            )
 
         def grouped(grouping_sets: list[tuple[str, ...]]) -> exp.Select:
             present = {name for grouping_set in grouping_sets for name in grouping_set}
             projections = [
-                exp.alias_(translated[name] if name in present else exp.Null(), name)
+                exp.alias_(
+                    translated[name]
+                    if name in present
+                    else typed_null(translated[name].type if name in translated else None),
+                    name,
+                )
                 for name in dims
             ]
             projections += leaves()
             projections += [
                 exp.alias_(
                     exp.Grouping(expressions=[translated[dim].copy()])
-                    if dim in groupable and dim in present
+                    if dim in groupable and dim in present and len(grouping_sets) > 1
                     else exp.Literal.number(0 if dim in present else 1),
                     name,
                 )
                 for dim, name in (grouping or {}).items()
             ]
+            if not present and not ctx.leaves:
+                # The empty set's row is an aggregate's, there even when no row passes, and
+                # without leaves it's all literals, which need no rows.
+                return exp.select(*projections, copy=False)
             group = group_of_sets(
                 [
                     tuple(translated[name].copy() for name in grouping_set if name in groupable)
@@ -1184,7 +1290,12 @@ class ExpandConstellationsRule:
             return query(projections, group)
 
         if sets is not None:
-            if any(
+            # GROUPING can't tell a set's dims from the rest when a dim isn't grouped by, as the
+            # dataset assigns it a constant, or when two dims are grouped by one expression, as
+            # the dataset assigns them alike, e.g. day and order_day both as ordered_at. Then
+            # each set is its own select, whose GROUPING is a literal.
+            assigned = [translated[name] for name in required if name in groupable]
+            if (len(sets) > 1 and len(set(assigned)) < len(assigned)) or any(
                 name not in groupable and any(name not in grouping_set for grouping_set in sets)
                 for name in required
             ):
@@ -1208,17 +1319,7 @@ class ExpandConstellationsRule:
                     for name, ordered in ctx.order
                 ]
             )
-        qualified = query(projections, group, order)
-        # Without leaves or a GROUP BY, e.g. just `'store' AS sales_channel`, the branch has a row
-        # per row of the dataset, which the join would multiply by every other branch's rows. The
-        # DISTINCT goes outside, since ExpandDatasetsRule rebuilds the dataset's select without it.
-        if not ctx.leaves and not groupings and not ctx.stack:
-            return (
-                exp.select("*")
-                .from_(qualified.subquery(fact.name, copy=False), copy=False)
-                .distinct()
-            )
-        return qualified
+        return query(projections, group, order)
 
     def _per_column(self, expr: exp.Expr, fact: exp.Table, ctx: ConstellationContext) -> exp.Expr:
         """
@@ -1385,10 +1486,7 @@ class ExpandConstellationsRule:
             # So expand_structs sorts and groups by its fields, as it does by a key's.
             value.meta[STRUCT] = struct.copy()
             return value
-        if not datatype.is_type(exp.DType.UNKNOWN, *exp.DataType.NESTED_TYPES):
-            # PostgreSQL reads two untyped NULLs stacked before a value as text, and the UNION
-            # fails.
-            null = exp.Cast(this=null, to=datatype.copy())
+        null = typed_null(datatype)
         # The role's mask, as a fact with the role reads through it: it can give a NULL a value,
         # or the column another type.
         field = None if path else ctx.constellation.get_column(role)
