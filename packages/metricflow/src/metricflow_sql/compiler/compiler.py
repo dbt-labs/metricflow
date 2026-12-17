@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import enum
 import functools
 import inspect
 import logging
@@ -9,6 +10,7 @@ from typing import get_args
 
 from sqlglot import Schema, TokenType, parse, parse_one, tokenize
 from sqlglot import expressions as exp
+from sqlglot.dialects.bigquery import BigQuery
 from sqlglot.dialects.dialect import (
     DATETIME_DELTA,
     Dialect,
@@ -27,7 +29,7 @@ from sqlglot.optimizer.qualify_columns import (
     quote_identifiers,
     validate_qualify_columns,
 )
-from sqlglot.optimizer.scope import traverse_scope
+from sqlglot.optimizer.scope import Scope, traverse_scope
 
 from metricflow_sql.compiler.catalog.cluster import Cluster
 from metricflow_sql.compiler.catalog.metadata import INFORMATION_SCHEMA, MetadataCatalog
@@ -354,6 +356,8 @@ class Compiler:
                 tables.update(dict.fromkeys(_physical_tables(planned)))
 
             dialect = self._dialect(engine, output_dialect)
+            if isinstance(Dialect.get_or_raise(dialect), BigQuery):
+                _rename_anonymous_columns(planned)
             # sqlglot writes some SQL by its operands' types, so type the query in its own
             # dialect, keeping the fields' types. A plan for another engine isn't typed.
             if engine is None:
@@ -652,6 +656,107 @@ def _positional(query: exp.Query) -> tuple[tuple[str, ...], exp.Query]:
         )
     ).from_(query.subquery("q", copy=False), copy=False)
     return names, renamed
+
+
+def _rename_anonymous_columns(expression: exp.Expr) -> None:
+    """Renames each column whose name starts with `$`, e.g. Omni's `$omni_pivot_row_num`, to one
+    that starts with `_` and that no other name has, e.g. `_omni_pivot_row_num`.
+
+    BigQuery treats such a column name as no name at all, so no query can read the column, e.g.
+    `SELECT t.$x FROM (SELECT 1 AS $x) AS t` fails with "Name $x not found inside t". Table, CTE
+    and struct field names starting with `$` work, so they're kept, and so are the columns of a
+    table or UNNEST, which the query can't rename. A name that something else also declares, e.g.
+    `WITH OFFSET AS $i`, is kept too, as its reads couldn't be told apart. With
+    `positional_columns`, the result keeps the query's own names, in `Plan.projection_names`.
+    """
+    if not any(
+        identifier.name.startswith("$") for identifier in expression.find_all(exp.Identifier)
+    ):
+        return
+    source_reads = {
+        id(column)
+        for scope in traverse_scope(expression)
+        for column in scope.columns
+        # Once qualified, only a read of a projection's alias, e.g. in a UNION's ORDER BY, names
+        # no table.
+        if column.table and not _is_derived(_source(scope, column.table))
+    }
+    columns: dict[str, list[exp.Identifier]] = {}
+    kept: set[str] = set()
+    for identifier in expression.find_all(exp.Identifier):
+        if identifier.name.startswith("$"):
+            match _role(identifier, source_reads):
+                case _Role.COLUMN:
+                    columns.setdefault(identifier.name, []).append(identifier)
+                case _Role.OTHER:
+                    kept.add(identifier.name)
+    for name in kept:
+        columns.pop(name, None)
+    if not columns:
+        return
+    # BigQuery's column names compare ignoring case, so a new name differs from every other in
+    # lowercase. Names are normalized, so one spelling is one column.
+    taken = {identifier.name.lower() for identifier in expression.find_all(exp.Identifier)}
+    for name, identifiers in columns.items():
+        new_name = find_new_name(taken, f"_{name[1:]}".lower())
+        taken.add(new_name)
+        for identifier in identifiers:
+            identifier.set("this", new_name)
+
+
+class _Role(enum.Enum):
+    COLUMN = enum.auto()  # names a query's or derived table's column, or reads one
+    NOT_COLUMN = enum.auto()  # names a table, CTE or field, or reads a table's or UNNEST's column
+    OTHER = enum.auto()  # declares a name some other way, e.g. a PIVOT's or OFFSET's column
+
+
+def _role(identifier: exp.Identifier, source_reads: set[int]) -> _Role:
+    """`source_reads` holds the ids of the columns that read a table or UNNEST."""
+    match identifier.parent:
+        case exp.Alias(parent=exp.Select() as select, arg_key="expressions"):
+            # `SELECT AS STRUCT` names its struct's fields, which a query reads as columns.
+            return _Role.OTHER if select.args.get("kind") else _Role.COLUMN
+        case exp.TableAlias() as alias:
+            if identifier.arg_key != "columns":
+                return _Role.NOT_COLUMN
+            return (
+                _Role.COLUMN
+                if isinstance(alias.parent, exp.Subquery | exp.Values | exp.CTE)
+                else _Role.OTHER
+            )
+        case exp.Column() as column:
+            # A qualified column names its table, so a third part, e.g. `t.s.x`, reads a field.
+            if (
+                identifier.arg_key == "this"
+                and not column.args.get("db")
+                and id(column) not in source_reads
+            ):
+                return _Role.COLUMN
+            return _Role.NOT_COLUMN
+        case exp.Table() | exp.Dot() | exp.ColumnDef(parent=exp.DataType()):
+            return _Role.NOT_COLUMN
+    return _Role.OTHER
+
+
+def _source(scope: Scope | None, name: str) -> exp.Expr | Scope | None:
+    """The source `name` names in `scope`, or in a scope it's nested in, as a correlated
+    subquery reads its outer query's."""
+    while scope is not None:
+        if name in scope.sources:
+            return scope.sources[name]
+        scope = scope.parent
+    return None
+
+
+def _is_derived(source: exp.Expr | Scope | None) -> bool:
+    """Whether `source` is a subquery, VALUES, CTE or LATERAL subquery, whose columns the query
+    names."""
+    if not isinstance(source, Scope):
+        return False
+    expression = source.expression
+    if isinstance(expression, exp.Lateral):
+        expression = expression.this
+    return isinstance(expression, exp.Query | exp.Values)
 
 
 def _apply(rule: OptimizerFn, expression: exp.Expr, arguments: Mapping[str, object]) -> exp.Expr:

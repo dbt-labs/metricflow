@@ -502,6 +502,64 @@ def test_positional_columns_rename_only_the_output() -> None:
     assert result.fetchall() == [(3, 4, 4), (1, 2, 2)]
 
 
+def test_bigquery_renames_columns_starting_with_dollar() -> None:
+    # BigQuery can't read a column named `$x`. `_x` is taken, so `$x` becomes `_x_2`, and `$X` is
+    # the same column, as BigQuery compares column names ignoring case.
+    sql = 'SELECT "$x", _x FROM (SELECT 1 AS "$x", 2 AS _x) AS t ORDER BY "$X"'
+    compiler = Compiler(input_dialect="trino", output_dialect="bigquery")
+    plan = compiler.compile(sql, read_only=True, positional_columns=True)
+
+    assert plan.projection_names == ("$x", "_x")
+    assert plan.out_sql == (
+        "SELECT\n"
+        "  `q`.`_x_2` AS `_0`,\n"
+        "  `q`.`_x` AS `_1`\n"
+        "FROM (\n"
+        "  SELECT\n"
+        "    `t`.`_x_2` AS `_x_2`,\n"
+        "    `t`.`_x` AS `_x`\n"
+        "  FROM (\n"
+        "    SELECT\n"
+        "      `t`.`_x_2` AS `_x_2`,\n"
+        "      `t`.`_x` AS `_x`\n"
+        "    FROM (\n"
+        "      SELECT\n"
+        "        1 AS `_x_2`,\n"
+        "        2 AS `_x`\n"
+        "    ) AS `t`\n"
+        "  ) AS `t`\n"
+        "  ORDER BY\n"
+        "    `_x_2` NULLS LAST\n"
+        ") AS `q`"
+    )
+
+
+def test_bigquery_keeps_table_and_struct_field_names_starting_with_dollar() -> None:
+    # BigQuery reads these names; only column names starting with `$` are anonymous.
+    sql = 'SELECT "$t".s."$f" AS v FROM (SELECT CAST(ROW(1) AS ROW("$f" INTEGER)) AS s) AS "$t"'
+    compiler = Compiler(input_dialect="trino", output_dialect="bigquery")
+
+    assert compiler.compile(sql, read_only=True).out_sql == (
+        "SELECT\n"
+        "  `$t`.`s`.`$f` AS `v`\n"
+        "FROM (\n"
+        "  SELECT\n"
+        "    CAST(STRUCT(1) AS STRUCT<`$f` INT64>) AS `s`\n"
+        ") AS `$t`"
+    )
+
+
+def test_bigquery_keeps_the_names_of_unnested_struct_fields_starting_with_dollar() -> None:
+    # `$f` reads the unnested struct's field, whose name comes from its type; its own result
+    # column is renamed.
+    sql = 'SELECT u."$f" FROM UNNEST(ARRAY[CAST(ROW(1) AS ROW("$f" INTEGER))]) AS u'
+    compiler = Compiler(input_dialect="trino", output_dialect="bigquery")
+
+    assert compiler.compile(sql, read_only=True).out_sql == (
+        "SELECT\n  `$f` AS `_f`\nFROM UNNEST([CAST(STRUCT(1) AS STRUCT<`$f` INT64>)])"
+    )
+
+
 @pytest.mark.parametrize(
     ("definition", "usage", "expected"),
     [
