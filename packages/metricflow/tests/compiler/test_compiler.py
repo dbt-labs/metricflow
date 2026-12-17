@@ -8,6 +8,7 @@ from typing import Any, cast
 import duckdb
 import pytest
 from sqlglot import exp, parse
+from sqlglot.dialects.dialect import Dialect
 from sqlglot.errors import ParseError, SqlglotError
 
 from metricflow_sql.compiler import compiler as compiler_module
@@ -17,6 +18,7 @@ from metricflow_sql.compiler.catalog.protocols import CatalogLike
 from metricflow_sql.compiler.catalog.semantic import SemanticCatalog
 from metricflow_sql.compiler.compiler import ANALYZER_RULES, Compiler
 from metricflow_sql.compiler.rules import expand_per as expand_per_module
+from metricflow_sql.compiler.session import SessionUpdate
 from metricflow_sql.objects.dataset import Calculation, Column, Table, View
 from metricflow_sql.registry.memory import InMemoryRegistry
 from metricflow_sql.schemas.load import Loader
@@ -999,3 +1001,53 @@ def test_session_catalog_selects_dataset_binding_over_nonsemantic_default() -> N
         "other_orders"
         in compiler.compile("SELECT id FROM orders()", catalog="other-catalog").out_sql
     )
+
+
+_SESSION_UPDATE = SessionUpdate((("query_max_stage_count", "200"),), "SET SESSION")
+
+
+def test_a_session_statement_hook_answers_without_sql() -> None:
+    compiler = Compiler(input_dialect="trino", output_dialect="duckdb")
+
+    plan = compiler.compile(
+        "SET SESSION query_max_stage_count = 200",
+        read_only=True,
+        session_statement=_answer_session,
+    )
+
+    assert plan.out_sql == ""
+    assert plan.session_properties == (("query_max_stage_count", "200"),)
+    assert plan.update_type == "SET SESSION"
+    assert plan.projection_names is None
+    assert plan.tables is None
+
+
+def test_without_a_session_statement_hook_a_set_statement_is_rejected() -> None:
+    with pytest.raises(ValueError, match="Only one query statement is supported"):
+        Compiler(input_dialect="trino").compile("SET SESSION a = 1", read_only=True)
+
+
+def test_a_session_statement_hook_that_declines_leaves_the_query_as_it_is() -> None:
+    compiler = Compiler(input_dialect="trino", output_dialect="duckdb")
+    queried = compiler.compile("SELECT 1 AS x")
+
+    plan = compiler.compile("SELECT 1 AS x", session_statement=_decline_session)
+
+    assert plan.out_sql == queried.out_sql
+    assert plan.session_properties is None
+    assert plan.update_type is None
+
+
+def test_explain_of_a_session_statement_is_rejected_with_a_hook() -> None:
+    with pytest.raises(ValueError, match="EXPLAIN supports only one query statement"):
+        Compiler(input_dialect="trino").compile(
+            "EXPLAIN SET SESSION a = 1", session_statement=_answer_session
+        )
+
+
+def _answer_session(statement: exp.Expr, dialect: Dialect) -> SessionUpdate | None:
+    return _SESSION_UPDATE
+
+
+def _decline_session(statement: exp.Expr, dialect: Dialect) -> SessionUpdate | None:
+    return None

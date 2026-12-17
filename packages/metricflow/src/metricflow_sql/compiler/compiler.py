@@ -47,6 +47,7 @@ from metricflow_sql.compiler.rules.nest_grouped_subqueries import nest_grouped_s
 from metricflow_sql.compiler.rules.nest_joined_sources import nest_joined_sources
 from metricflow_sql.compiler.rules.nest_windows import nest_windows
 from metricflow_sql.compiler.rules.passthrough_tables import name_passthrough_tables
+from metricflow_sql.compiler.session import SessionStatement
 from metricflow_sql.compiler.table_arguments import bind_table_arguments
 from metricflow_sql.utils.normalize import normalizing_dialect
 
@@ -91,6 +92,14 @@ class Plan:
     # The physical tables `out_sql` reads, by their parts as written, e.g. `("shop", "main","orders")`.
     # None unless compiled `with_tables`
     tables: tuple[tuple[str, ...], ...] | None = None
+
+    # The session properties a protocol's statement sets, as (name, value) pairs; None for a plan
+    # that runs SQL. A plan that sets them carries no SQL.
+    session_properties: tuple[tuple[str, str], ...] | None = None
+
+    # The kind of statement that sets `session_properties`, for the client to answer with, e.g. so a
+    # client that only applies a session change when it recognizes the kind can; None otherwise.
+    update_type: str | None = None
 
 
 # Names are quoted once normalized, so they compare exactly with the registry's.
@@ -184,6 +193,7 @@ class Compiler:
         guard: Guard | None = None,
         warehouse: WarehouseDefaults | None = None,
         system_functions: Mapping[type[exp.Func], exp.Expr] | None = None,
+        session_statement: SessionStatement | None = None,
         prepared_statements: Mapping[str, str] | None = None,
     ) -> Plan:
         """Compiles `sql`.
@@ -212,6 +222,11 @@ class Compiler:
 
         `system_functions` replaces each call whose exact sqlglot type is a key with a copy of its
         value. The query's dialect sets the type, e.g. Trino reads `version()` as `CurrentVersion`.
+
+        `session_statement` answers a protocol's statement that changes the client's session and
+        runs nothing, offered as it was parsed and with the dialect it was parsed in. When it
+        answers, the plan carries no SQL: only the properties the statement set, and the kind of
+        statement it was. Without a hook, every statement compiles as written.
 
         `prepared_statements` is the SQL of each named prepared statement, by name, so Trino's
         `EXECUTE <name> USING ...` binds as `EXECUTE IMMEDIATE <its SQL> USING ...`. Every other
@@ -257,6 +272,19 @@ class Compiler:
                         pass
                     case _:
                         raise ValueError("EXPLAIN supports only one query statement")
+        if (
+            session_statement is not None
+            and not explain
+            and len(expressions) == 1
+            and (statement := expressions[0]) is not None
+        ):
+            update = session_statement(statement, Dialect.get_or_raise(input_dialect))
+            if update is not None:
+                return Plan(
+                    out_sql="",
+                    session_properties=update.properties,
+                    update_type=update.update_type,
+                )
         if self.rewrite_rules:
             arguments = {"dialect": input_dialect, "catalog": default_catalog, "db": default_db}
             for i, statement in enumerate(expressions):
