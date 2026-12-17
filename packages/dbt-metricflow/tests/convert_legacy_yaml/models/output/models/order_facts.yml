@@ -9,7 +9,6 @@ models:
       - name: ordered_at
       - name: amount
 
-# Converted by `metricflow-serve convert-legacy-yaml` from this file's MetricFlow v1 YAML.
 knowledge:
   datasets:
     - name: legacy.order_facts

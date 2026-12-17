@@ -28,7 +28,6 @@ models:
               arguments:
                 values: ["new", "returning"]
 
-# Converted by `metricflow-serve convert-legacy-yaml` from this file's MetricFlow v1 YAML.
 knowledge:
   datasets:
     - name: legacy.customers

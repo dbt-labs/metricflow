@@ -11,7 +11,6 @@ models:
       - name: is_drink_item
       - name: product_price
 
-# Converted by `metricflow-serve convert-legacy-yaml` from this file's MetricFlow v1 YAML.
 knowledge:
   datasets:
     - name: legacy.products

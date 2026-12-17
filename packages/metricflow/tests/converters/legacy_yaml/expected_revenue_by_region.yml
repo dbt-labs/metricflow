@@ -1,0 +1,6 @@
+version: 2
+models:
+  - name: revenue_by_region
+    config:
+      materialized: view
+      metricflow: true

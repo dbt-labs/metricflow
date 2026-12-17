@@ -1,0 +1,9 @@
+version: 2
+models:
+  - name: order_metrics
+    description: Key order metrics grouped by day.
+    config:
+      materialized: table
+      metricflow: true
+      meta:
+        label: Order Metrics

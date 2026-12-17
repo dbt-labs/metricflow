@@ -1,0 +1,9 @@
+version: 2
+models:
+  - name: revenue_metrics
+    description: Key revenue metrics grouped by day.
+    config:
+      materialized: table
+      metricflow: true
+      meta:
+        label: Revenue Metrics

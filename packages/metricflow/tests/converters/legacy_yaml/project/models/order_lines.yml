@@ -31,8 +31,23 @@ models:
       - name: date_day
         granularity: day
 
-# Not converted, so removed with the rest.
+# Converted to the model of its export, beside this file.
 saved_queries:
   - name: line_totals
+    description: Web order lines by day.
+    label: Line Totals
     query_params:
       metrics: [line_count]
+      group_by:
+        - TimeDimension('metric_time', 'day')
+        - Dimension('order__channel')
+      where:
+        - "{{ Dimension('order__channel') }} = 'web'"
+      order_by:
+        - Metric('line_count').descending(True)
+      limit: 100
+    exports:
+      - name: daily_web_lines
+        config:
+          export_as: table
+          schema: reports

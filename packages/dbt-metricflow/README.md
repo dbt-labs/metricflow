@@ -250,8 +250,8 @@ GROUP BY ALL
 - Filters, cumulative metrics, offsets and non-additive dimensions become filtered aggregates,
   window functions and `PER`s of the measures' calculations.
 
-What can't be converted is left out, with a warning for each: conversion metrics, saved queries,
-filters on metrics, custom granularities, `join_to_timespine`, and cumulative metrics of
+What can't be converted is left out, with a warning for each: conversion metrics, saved queries
+(which `convert-legacy-yaml` converts), filters on metrics, custom granularities, `join_to_timespine`, and cumulative metrics of
 aggregations a running window can't compute, e.g. `count_distinct`. Without a time spine,
 periods without rows are left out of windows, e.g. a trailing 7 days.
 
@@ -269,8 +269,12 @@ It replaces the v1 YAML in each of the project's schema
 files with its conversion, under `knowledge`, and writes what several files share, e.g. the
 `legacy.metrics` constellation, to the shared schema file. A converted dataset reads a model the
 project documents as `ref('<model>')`, so its columns come from the model's documentation, which
-gets the columns it reads that it doesn't document. Saved queries and what it can't convert
-are removed, and it prints each of those.
+gets the columns it reads that it doesn't document. Each saved query's export becomes a
+`metricflow=true` model that queries `legacy.metrics`, named for the export and materialized as
+its `export_as`; a saved query without exports becomes a view of its own name. Its SQL file goes
+beside the schema file that declared the saved query, with a schema file of its own,
+`<model>.yml`, that configures and documents it. What it can't convert
+is removed, and it prints each of those.
 
 ## Setting up dbt Cloud
 

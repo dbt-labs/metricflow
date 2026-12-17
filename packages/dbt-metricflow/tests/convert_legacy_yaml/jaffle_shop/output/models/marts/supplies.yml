@@ -10,7 +10,6 @@ models:
       - name: supply_cost
       - name: is_perishable_supply
 
-# Converted by `metricflow-serve convert-legacy-yaml` from this file's MetricFlow v1 YAML.
 knowledge:
   datasets:
     - name: legacy.supplies

@@ -1,0 +1,9 @@
+version: 2
+models:
+  - name: customer_order_metrics
+    description: Key customer order metrics grouped by customer.
+    config:
+      materialized: table
+      metricflow: true
+      meta:
+        label: Customer Order Metrics

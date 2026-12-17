@@ -1,0 +1,10 @@
+version: 2
+models:
+  - name: daily_web_lines
+    description: Web order lines by day.
+    config:
+      materialized: table
+      metricflow: true
+      schema: reports
+      meta:
+        label: Line Totals

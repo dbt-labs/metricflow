@@ -2,7 +2,8 @@
 
 `project/` is a dbt project with v1 YAML in dbt's forms. `expected_orders.yml` and
 `expected_order_lines.yml` are its v1 files once their v1 YAML is replaced, and `expected.yml` is
-the new file of what they share. `models/order_lines.yml` mixes v1 YAML with the rest.
+the new file of what they share. `expected_daily_web_lines.*` and `expected_revenue_by_region.*`
+are the SQL and schema files of the models its saved queries convert to. `models/order_lines.yml` mixes v1 YAML with the rest.
 `--overwrite-fixtures` records what the command produces instead of checking it.
 """
 
@@ -30,6 +31,10 @@ PROJECT = HERE / "project"
 EXPECTED = HERE / "expected.yml"
 EXPECTED_ORDER_LINES = HERE / "expected_order_lines.yml"
 EXPECTED_ORDERS = HERE / "expected_orders.yml"
+EXPECTED_DAILY_WEB_LINES = HERE / "expected_daily_web_lines.sql"
+EXPECTED_DAILY_WEB_LINES_SCHEMA = HERE / "expected_daily_web_lines.yml"
+EXPECTED_REVENUE_BY_REGION = HERE / "expected_revenue_by_region.sql"
+EXPECTED_REVENUE_BY_REGION_SCHEMA = HERE / "expected_revenue_by_region.yml"
 DIALECT = "duckdb"
 QUERIES = [
     "SELECT customer.region, AGG(revenue), AGG(eu_revenue) FROM legacy.metrics GROUP BY ALL",
@@ -514,32 +519,49 @@ def test_main_replaces_v1_semantics_with_v2(
     output = project / "models" / "legacy_v2.yml"
     orders = project / "models" / "marts" / "orders.yml"
     order_lines = project / "models" / "order_lines.yml"
+    daily_web_lines = project / "models" / "daily_web_lines.sql"
+    revenue_by_region = project / "models" / "marts" / "revenue_by_region.sql"
+    daily_web_lines_schema = daily_web_lines.with_suffix(".yml")
+    revenue_by_region_schema = revenue_by_region.with_suffix(".yml")
 
     # act
     legacy_yaml.main([str(project), str(output), "--dialect", DIALECT])
 
     # assert
     after = _get_file_states(project)
-    # Only the shared file is new, and the files without v1 YAML, e.g. the time spine's SQL, are
-    # as they were.
+    # Only the shared file and the saved queries' models are new, and the files without v1 YAML,
+    # e.g. the time spine's SQL, are as they were.
+    models = {daily_web_lines, revenue_by_region}
+    model_schemas = {daily_web_lines_schema, revenue_by_region_schema}
     written = {output, orders, order_lines}
-    assert set(after) == set(before) | {output}
-    assert {path: after[path] for path in after if path not in written} == {
-        path: before[path] for path in before if path not in written
+    assert set(after) == set(before) | {output} | models | model_schemas
+    assert {
+        path: after[path] for path in after if path not in written | models | model_schemas
+    } == {path: before[path] for path in before if path not in written}
+    expected = {
+        output: EXPECTED,
+        orders: EXPECTED_ORDERS,
+        order_lines: EXPECTED_ORDER_LINES,
+        daily_web_lines: EXPECTED_DAILY_WEB_LINES,
+        revenue_by_region: EXPECTED_REVENUE_BY_REGION,
+        daily_web_lines_schema: EXPECTED_DAILY_WEB_LINES_SCHEMA,
+        revenue_by_region_schema: EXPECTED_REVENUE_BY_REGION_SCHEMA,
     }
-    expected = {output: EXPECTED, orders: EXPECTED_ORDERS, order_lines: EXPECTED_ORDER_LINES}
     for path, fixture in expected.items():
         if overwrite:
             fixture.write_text(path.read_text())
         else:
             assert path.read_text() == fixture.read_text()
-    _validate_fragment([YAML(typ="safe").load(path.read_text()) for path in sorted(written)])
+    _validate_fragment(
+        [YAML(typ="safe").load(path.read_text()) for path in sorted(written)],
+        tuple(path.read_text() for path in sorted(models)),
+    )
     out = capsys.readouterr().out
-    assert (
-        "Not converted, and removed: saved query 'line_totals': saved queries and exports aren't "
-        "converted"
-    ) in out
+    assert "Not converted" not in out
     assert f"Wrote `{output}`" in out
+    assert (
+        f"Wrote `{daily_web_lines}` and `{daily_web_lines_schema}`, the model of a saved query"
+    ) in out
     assert f"Replaced MetricFlow v1 semantics with v2 in `{orders}`" in out
     assert f"Replaced MetricFlow v1 semantics with v2 in `{order_lines}`" in out
 
@@ -760,7 +782,6 @@ models:
     columns:
       - {name: id, entity: primary, tests: [unique]}
 
-# Converted by `metricflow-serve convert-legacy-yaml` from this file's MetricFlow v1 YAML.
 knowledge:
   datasets:
     - name: legacy.orders
@@ -950,7 +971,6 @@ semantics:
       source:
         location: orders
 
-# Converted by `metricflow-serve convert-legacy-yaml` from this file's MetricFlow v1 YAML.
 knowledge:
   entities:
     - name: legacy.order
@@ -1092,6 +1112,555 @@ saved_queries:
     assert "Not converted, and removed:" in capsys.readouterr().out
 
 
+_SAVED_QUERY_PROJECT = """
+semantic_models:
+  - name: orders
+    model: ref('orders')
+    defaults:
+      agg_time_dimension: ordered_at
+    entities:
+      - name: order
+        type: primary
+        expr: order_id
+    dimensions:
+      - name: ordered_at
+        type: time
+        type_params:
+          time_granularity: day
+    measures:
+      - name: order_count
+        agg: count
+        expr: order_id
+        create_metric: true
+
+saved_queries:
+"""
+
+
+def test_main_writes_a_model_per_export(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # arrange
+    _write_project(
+        tmp_path,
+        _SAVED_QUERY_PROJECT
+        + """
+  - name: order_counts
+    label: Order Counts
+    tags: monthly
+    config:
+      schema: reports
+      group: finance
+      tags: [exports, monthly]
+      meta:
+        owner: finance-team
+    query_params:
+      metrics: [order_count]
+      group_by: ["TimeDimension('metric_time', 'month')"]
+    exports:
+      - name: monthly_orders
+        config:
+          export_as: table
+      - name: monthly_orders_view
+        config:
+          schema: views
+          alias: orders_by_month
+          database: reporting
+""",
+    )
+
+    # act
+    legacy_yaml.main([str(tmp_path), "models/legacy_v2.yml", "--dialect", DIALECT])
+
+    # assert
+    models = tmp_path / "models"
+    sql = (
+        "SELECT\n"
+        "  DATE_TRUNC('MONTH', metric_time) AS metric_time__month,\n"
+        "  AGG(order_count) AS order_count\n"
+        "FROM legacy.metrics\n"
+        "GROUP BY ALL\n"
+    )
+    assert (models / "monthly_orders.sql").read_text() == sql
+    assert (models / "monthly_orders_view.sql").read_text() == sql
+    assert YAML(typ="safe").load((models / "monthly_orders.yml").read_text()) == {
+        "version": 2,
+        "models": [
+            {
+                "name": "monthly_orders",
+                "config": {
+                    "materialized": "table",
+                    "metricflow": True,
+                    "schema": "reports",
+                    "group": "finance",
+                    "tags": ["exports", "monthly"],
+                    "meta": {"owner": "finance-team", "label": "Order Counts"},
+                },
+            }
+        ],
+    }
+    assert YAML(typ="safe").load((models / "monthly_orders_view.yml").read_text()) == {
+        "version": 2,
+        "models": [
+            {
+                "name": "monthly_orders_view",
+                "config": {
+                    "materialized": "view",
+                    "metricflow": True,
+                    "schema": "views",
+                    "alias": "orders_by_month",
+                    "database": "reporting",
+                    "group": "finance",
+                    "tags": ["exports", "monthly"],
+                    "meta": {"owner": "finance-team", "label": "Order Counts"},
+                },
+            }
+        ],
+    }
+    assert "models" not in YAML(typ="safe").load((models / "schema.yml").read_text())
+    assert "Not converted" not in capsys.readouterr().out
+
+
+def test_main_skips_a_saved_query_whose_model_exists(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # arrange
+    _write_project(
+        tmp_path,
+        _SAVED_QUERY_PROJECT
+        + """
+  - name: orders
+    query_params:
+      metrics: [order_count]
+""",
+    )
+    orders_sql = tmp_path / "models" / "orders.sql"
+    orders_sql.write_text("SELECT 1 AS order_id")
+
+    # act
+    legacy_yaml.main([str(tmp_path), "models/legacy_v2.yml", "--dialect", DIALECT])
+
+    # assert
+    assert orders_sql.read_text() == "SELECT 1 AS order_id"
+    schema = tmp_path / "models" / "schema.yml"
+    assert "models" not in YAML(typ="safe").load(schema.read_text())
+    assert (
+        f"Not converted, and removed: {schema}: saved query 'orders': a model, seed or snapshot "
+        "named 'orders' exists"
+    ) in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("relative_path", "text"),
+    [
+        ("seeds/order_metrics.csv", "order_id\n1\n"),
+        ("snapshots/snapshots.sql", "{% snapshot order_metrics %}\nSELECT 1\n{% endsnapshot %}\n"),
+    ],
+)
+def test_main_skips_a_saved_query_whose_seed_or_snapshot_exists(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], relative_path: str, text: str
+) -> None:
+    # arrange
+    _write_project(
+        tmp_path,
+        _SAVED_QUERY_PROJECT
+        + """
+  - name: order_metrics
+    query_params:
+      metrics: [order_count]
+""",
+    )
+    existing = tmp_path / relative_path
+    existing.parent.mkdir(parents=True, exist_ok=True)
+    existing.write_text(text)
+
+    # act
+    legacy_yaml.main([str(tmp_path), "models/legacy_v2.yml", "--dialect", DIALECT])
+
+    # assert
+    assert not (tmp_path / "models" / "order_metrics.sql").exists()
+    assert (
+        "saved query 'order_metrics': a model, seed or snapshot named 'order_metrics' exists"
+    ) in capsys.readouterr().out
+
+
+def test_main_skips_a_saved_query_whose_schema_file_is_the_output(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # arrange
+    _write_project(
+        tmp_path,
+        _SAVED_QUERY_PROJECT
+        + """
+  - name: daily_orders
+    query_params:
+      metrics: [order_count]
+""",
+    )
+    output = tmp_path / "models" / "daily_orders.yml"
+
+    # act
+    legacy_yaml.main([str(tmp_path), "models/daily_orders.yml", "--dialect", DIALECT])
+
+    # assert
+    assert "constellations" in YAML(typ="safe").load(output.read_text())["knowledge"]
+    assert not (tmp_path / "models" / "daily_orders.sql").exists()
+    assert (
+        f"saved query 'daily_orders': `{output}` is the shared schema file"
+    ) in capsys.readouterr().out
+
+
+def test_main_groups_by_a_dimension_of_a_primary_entity_without_key(tmp_path: Path) -> None:
+    # arrange
+    _write_project(
+        tmp_path,
+        """
+semantic_models:
+  - name: bookings
+    model: ref('bookings')
+    primary_entity: booking
+    defaults:
+      agg_time_dimension: ds
+    entities:
+      - name: listing
+        type: foreign
+        expr: listing_id
+    dimensions:
+      - name: ds
+        type: time
+        type_params:
+          time_granularity: day
+      - name: is_instant
+        type: categorical
+    measures:
+      - name: booking_count
+        agg: count
+        expr: booking_id
+        create_metric: true
+
+saved_queries:
+  - name: instant_bookings
+    query_params:
+      metrics: [booking_count]
+      group_by: ["Dimension('booking__is_instant')"]
+""",
+    )
+
+    # act
+    legacy_yaml.main([str(tmp_path), "models/legacy_v2.yml", "--dialect", DIALECT])
+
+    # assert
+    sql = (tmp_path / "models" / "instant_bookings.sql").read_text()
+    assert "is_instant AS booking__is_instant" in sql
+
+
+def test_main_groups_a_time_dimension_without_grain_by_its_default(tmp_path: Path) -> None:
+    # arrange
+    _write_project(
+        tmp_path,
+        _SAVED_QUERY_PROJECT
+        + """
+  - name: daily_orders
+    query_params:
+      metrics: [order_count]
+      group_by: ["TimeDimension('metric_time')", "Dimension('order__ordered_at')"]
+      order_by: ["TimeDimension('metric_time', 'day')"]
+""",
+    )
+
+    # act
+    legacy_yaml.main([str(tmp_path), "models/legacy_v2.yml", "--dialect", DIALECT])
+
+    # assert
+    sql = (tmp_path / "models" / "daily_orders.sql").read_text()
+    assert "DATE_TRUNC('DAY', metric_time) AS metric_time__day" in sql
+    assert "AS order__ordered_at__day" in sql
+    assert "ORDER BY\n  metric_time__day" in sql
+
+
+_ORDERS = """
+  - name: orders
+    model: ref('orders')
+    defaults:
+      agg_time_dimension: ordered_at
+{keys}
+    dimensions:
+      - name: ordered_at
+        type: time
+        type_params:
+          time_granularity: day
+    measures:
+      - name: order_count
+        agg: count
+        expr: order_id
+        create_metric: true
+"""
+_ORDER_ITEMS = """
+  - name: order_items
+    model: ref('order_items')
+    defaults:
+      agg_time_dimension: ordered_at
+    entities:
+      - name: order_item
+        type: primary
+        expr: order_item_id
+      - name: order
+        type: foreign
+        expr: order_id
+    dimensions:
+      - name: ordered_at
+        type: time
+        type_params:
+          time_granularity: month
+    measures:
+      - name: item_count
+        agg: count
+        expr: order_item_id
+        create_metric: true
+"""
+
+
+@pytest.mark.parametrize(
+    "semantic_models",
+    [
+        # Only the primary entity's semantic model owns `order__ordered_at`, not one with a
+        # foreign `order`, even if it comes first.
+        _ORDER_ITEMS
+        + _ORDERS.format(
+            keys="    entities:\n      - name: order\n        type: primary\n        expr: order_id"
+        ),
+        # A semantic model's primary entity without a key.
+        _ORDERS.format(keys="    primary_entity: order"),
+    ],
+)
+def test_main_groups_a_time_dimension_by_its_primary_entitys_model_default(
+    tmp_path: Path, semantic_models: str
+) -> None:
+    # arrange
+    _write_project(
+        tmp_path,
+        f"""
+semantic_models:{semantic_models}
+saved_queries:
+  - name: daily_orders
+    query_params:
+      metrics: [order_count]
+      group_by: ["TimeDimension('order__ordered_at')"]
+""",
+    )
+
+    # act
+    legacy_yaml.main([str(tmp_path), "models/legacy_v2.yml", "--dialect", DIALECT])
+
+    # assert
+    sql = (tmp_path / "models" / "daily_orders.sql").read_text()
+    assert "AS order__ordered_at__day" in sql
+    assert "DATE_TRUNC('DAY', " in sql
+
+
+_MONTHLY_SEMANTICS = """
+  - name: budgets
+    model: ref('budgets')
+    defaults:
+      agg_time_dimension: budget_month
+    entities:
+      - name: budget
+        type: primary
+        expr: budget_id
+    dimensions:
+      - name: budget_month
+        type: time
+        type_params:
+          time_granularity: month
+    measures:
+      - name: budget_total
+        agg: sum
+        expr: amount
+        create_metric: true
+
+metrics:
+  - name: monthly_order_count
+    type: simple
+    time_granularity: month
+    type_params:
+      measure: order_count
+  - name: orders_per_budget
+    type: ratio
+    type_params:
+      numerator: order_count
+      denominator: budget_total
+
+saved_queries:
+"""
+
+
+@pytest.mark.parametrize(
+    "metrics",
+    [
+        # Its aggregation time dimension is monthly.
+        "[budget_total]",
+        # The coarsest of its metrics' defaults.
+        "[order_count, budget_total]",
+        # Its own default.
+        "[monthly_order_count]",
+        # Its inputs' aggregation time dimensions.
+        "[orders_per_budget]",
+    ],
+)
+def test_main_groups_metric_time_without_grain_by_its_metrics_default(
+    tmp_path: Path, metrics: str
+) -> None:
+    # arrange
+    _write_project(
+        tmp_path,
+        _SAVED_QUERY_PROJECT.replace("\nsaved_queries:\n", _MONTHLY_SEMANTICS)
+        + f"""
+  - name: monthly_metrics
+    query_params:
+      metrics: {metrics}
+      group_by: ["TimeDimension('metric_time')"]
+      order_by: ["TimeDimension('metric_time', 'month')"]
+""",
+    )
+
+    # act
+    legacy_yaml.main([str(tmp_path), "models/legacy_v2.yml", "--dialect", DIALECT])
+
+    # assert
+    sql = (tmp_path / "models" / "monthly_metrics.sql").read_text()
+    assert "DATE_TRUNC('MONTH', metric_time) AS metric_time__month" in sql
+    assert "ORDER BY\n  metric_time__month" in sql
+
+
+_CUMULATIVE_SEMANTICS = """
+models:
+  - name: metricflow_time_spine
+    time_spine:
+      standard_granularity_column: date_day
+    columns:
+      - name: date_day
+        granularity: day
+
+metrics:
+  - name: weekly_orders
+    type: cumulative
+    type_params:
+      measure: order_count
+      cumulative_type_params:
+        window: 7 days
+  - name: weekly_orders_doubled
+    type: derived
+    type_params:
+      expr: weekly_orders * 2
+      metrics:
+        - name: weekly_orders
+
+saved_queries:
+"""
+
+
+@pytest.mark.parametrize("metric", ["weekly_orders", "weekly_orders_doubled"])
+def test_main_fills_metric_time_of_a_cumulative_metric_from_the_time_spine(
+    tmp_path: Path, metric: str
+) -> None:
+    # arrange
+    _write_project(
+        tmp_path,
+        _SAVED_QUERY_PROJECT.replace("\nsaved_queries:\n", _CUMULATIVE_SEMANTICS)
+        + f"""
+  - name: weekly
+    query_params:
+      metrics: [{metric}]
+      group_by: ["TimeDimension('metric_time', 'week')"]
+      order_by: ["Metric('{metric}').descending(True)", "TimeDimension('metric_time', 'week')"]
+      limit: 10
+""",
+    )
+
+    # act
+    legacy_yaml.main([str(tmp_path), "models/legacy_v2.yml", "--dialect", DIALECT])
+
+    # assert
+    sql = (tmp_path / "models" / "weekly.sql").read_text()
+    assert (
+        "ORDER BY\n"
+        "  metric_time__week WITH FILL FROM (\n"
+        "    SELECT DISTINCT\n"
+        "      DATE_TRUNC('WEEK', date_day)\n"
+        "    FROM legacy.time_spine__day\n"
+        "  ),\n"
+        f"  {metric} DESC\n"
+        "LIMIT 10\n"
+    ) in sql
+    documents = [
+        YAML(typ="safe").load(path.read_text())
+        for path in (tmp_path / "models" / "legacy_v2.yml", tmp_path / "models" / "schema.yml")
+    ]
+    _validate_fragment([d for d in documents if "knowledge" in d], (sql,), shared=False)
+
+
+def test_main_skips_a_saved_query_whose_schema_file_exists(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # arrange
+    _write_project(
+        tmp_path,
+        _SAVED_QUERY_PROJECT
+        + """
+  - name: order_totals
+    query_params:
+      metrics: [order_count]
+""",
+    )
+    order_totals = tmp_path / "models" / "order_totals.yml"
+    order_totals.write_text("version: 2\n")
+
+    # act
+    legacy_yaml.main([str(tmp_path), "models/legacy_v2.yml", "--dialect", DIALECT])
+
+    # assert
+    assert order_totals.read_text() == "version: 2\n"
+    assert not (tmp_path / "models" / "order_totals.sql").exists()
+    schema = tmp_path / "models" / "schema.yml"
+    assert (
+        f"Not converted, and removed: {schema}: saved query 'order_totals': `{order_totals}` exists"
+    ) in capsys.readouterr().out
+
+
+def test_main_warns_of_saved_queries_it_cannot_convert(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # arrange
+    _write_project(
+        tmp_path,
+        _SAVED_QUERY_PROJECT
+        + """
+  - name: unknown_metric
+    query_params:
+      metrics: [revenue]
+  - name: unknown_dimension
+    query_params:
+      metrics: [order_count]
+      group_by: ["Dimension('customer__region')"]
+  - name: metric_filter
+    query_params:
+      metrics: [order_count]
+      where: "{{ Metric('order_count', group_by=['order']) }} > 1"
+""",
+    )
+
+    # act
+    legacy_yaml.main([str(tmp_path), "models/legacy_v2.yml", "--dialect", DIALECT])
+
+    # assert
+    assert sorted(path.name for path in (tmp_path / "models").glob("*.sql")) == []
+    out = capsys.readouterr().out
+    assert "saved query 'unknown_metric': its metric 'revenue' isn't converted" in out
+    assert (
+        "saved query 'unknown_dimension': its `customer__region` isn't reachable from the "
+        "constellation"
+    ) in out
+    assert "saved query 'metric_filter': filters on metrics aren't converted" in out
+
+
 def test_main_refuses_a_project_without_v1_yaml(tmp_path: Path) -> None:
     # arrange
     project = tmp_path / "project"
@@ -1214,9 +1783,12 @@ def _get_file_states(directory: Path) -> dict[Path, tuple[bytes, int]]:
     }
 
 
-def _validate_fragment(documents: list[dict[str, Any]]) -> None:
+def _validate_fragment(
+    documents: list[dict[str, Any]], queries: tuple[str, ...] = (), *, shared: bool = True
+) -> None:
     """
-    Checks the schema files' objects are valid fragments that each of `QUERIES` compiles on.
+    Checks the schema files' objects are valid fragments that each of `queries`, and of `QUERIES`
+    if `shared`, compiles on.
     """
     # A `ref('<model>')` source reads the model's documented columns, as dbt-metricflow-sql does.
     model_columns = {
@@ -1239,7 +1811,7 @@ def _validate_fragment(documents: list[dict[str, Any]]) -> None:
         input_dialect=DIALECT,
         output_dialect=DIALECT,
     )
-    for query in QUERIES:
+    for query in (*(QUERIES if shared else ()), *queries):
         compiler.compile(query)
 
 

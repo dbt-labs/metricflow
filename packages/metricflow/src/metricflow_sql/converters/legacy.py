@@ -46,6 +46,12 @@ The legacy concepts map onto the fragment's as follows:
   the times they're of, as legacy MetricFlow joins an offset's.
 - A query of `metric_time` alone lists the day time spine's days, which the constellation assigns
   `metric_time`, as legacy MetricFlow's does.
+- A saved query, if `Converter` is asked to convert them, is a query of the constellation, e.g.
+  `SELECT customer.region AS customer__region, AGG(revenue) AS revenue FROM legacy.metrics GROUP BY
+  ALL`. Its columns have legacy MetricFlow's names, e.g. `metric_time__day`, so its exports' tables
+  keep theirs. One of a cumulative metric fills its `metric_time` from the time spine, e.g. `ORDER
+  BY metric_time__day WITH FILL FROM (...)`, so it lists every period, as legacy MetricFlow's
+  does. Else each saved query is a warning.
 
 Expressions are in the warehouse's dialect, as are the legacy manifest's, which are kept as they
 are written; sqlglot writes what the conversion adds, e.g. `ARG_MAX` or `MAX_BY`.
@@ -60,7 +66,7 @@ import logging
 import re
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -149,6 +155,9 @@ class Conversion:
 
     E.g. `orders__offset_1_week` (not `legacy.orders__offset_1_week`) -> `orders`. Time spines'
     datasets aren't built from a semantic model, so they aren't in it."""
+    queries: dict[str, str] = field(default_factory=dict)
+    """Converted saved query's name -> its SQL, a query of the constellation, in the manifest's
+    order. Empty unless the converter is asked to convert saved queries."""
 
 
 def convert(manifest: dict[str, Any], bundle: str, dialect: str) -> Conversion:
@@ -161,6 +170,29 @@ def convert(manifest: dict[str, Any], bundle: str, dialect: str) -> Conversion:
 
 class _Skip(Exception):
     """Why an object can't be converted."""
+
+
+@dataclass(frozen=True)
+class _Reference:
+    """A legacy reference, e.g. `TimeDimension('metric_time', 'day')`, parsed."""
+
+    kind: str
+    """`Dimension`, `TimeDimension`, `Entity` or `Metric`."""
+    path: list[str]
+    """Its entities and element, e.g. `['customer', 'region']`, without a grain."""
+    grain: str | None = None
+    date_part: str | None = None
+    descending: bool = False
+    """Whether an order by it is descending, e.g. `Metric('revenue').descending(True)`."""
+
+    def get_column_name(self) -> str:
+        """Returns the name legacy MetricFlow gives its column, e.g. `metric_time__day`."""
+        parts = list(self.path)
+        if self.date_part is not None:
+            parts.append(f"extract_{self.date_part}")
+        elif self.grain is not None:
+            parts.append(self.grain)
+        return _SEPARATOR.join(parts)
 
 
 @dataclass
@@ -280,9 +312,17 @@ class Converter:
     A subclass may override `_format_sql` to reformat the SQL expressions it writes.
     """
 
-    def __init__(self, manifest: dict[str, Any], bundle: str, dialect: str) -> None:
+    def __init__(
+        self,
+        manifest: dict[str, Any],
+        bundle: str,
+        dialect: str,
+        convert_saved_queries: bool = False,
+    ) -> None:
         self.bundle = bundle
         self.dialect = dialect
+        # Off, each saved query is a warning: a fragment has nowhere to put a query.
+        self.convert_saved_queries = convert_saved_queries
         self.warnings: list[ConversionWarning] = []
         self.models: dict[str, dict[str, Any]] = {}
         for model in manifest.get("semantic_models") or []:
@@ -382,13 +422,25 @@ class Converter:
                 self.aggregations[measure["name"]] = self._aggregation(model, measure)
         for name in self.metrics:
             self._metric(name)
-        for query in self.saved_queries:
-            self._warn(
-                f"saved query '{query['name']}'", "saved queries and exports aren't converted"
-            )
         fragment = self._fragment()
+        queries: dict[str, str] = {}
+        # Only once the constellation is built: a query can only read the roles it has.
+        roles = {
+            role["name"]
+            for constellation in fragment.get("constellations", ())
+            for role in constellation.get("roles", ())
+        }
+        for query in self.saved_queries:
+            path = f"saved query '{query['name']}'"
+            if not self.convert_saved_queries:
+                self._warn(path, "saved queries and exports aren't converted")
+                continue
+            try:
+                queries[query["name"]] = self._convert_saved_query(query, roles)
+            except _Skip as skip:
+                self._warn(path, str(skip))
         datasets = {dataset.name: dataset.model["name"] for dataset in self.datasets.values()}
-        return Conversion(fragment, tuple(self.warnings), datasets)
+        return Conversion(fragment, tuple(self.warnings), datasets, queries)
 
     def _format_sql(self, sql: str) -> str:  # noqa: PLR6301 - subclasses override it
         """Returns `sql`, a SQL expression the fragment has, as the fragment writes it: as it is."""
@@ -1235,57 +1287,17 @@ class Converter:
         `listing.country`, and `TimeDimension('metric_time', 'month')` is `DATE_TRUNC('MONTH',
         ds)`.
         """
-        try:
-            call = ast.parse(jinja, mode="eval").body
-        except SyntaxError:
-            raise _Skip(f"its filter's `{{{{ {jinja} }}}}` isn't a reference") from None
-        grain: str | None = None
-        date_part: str | None = None
-        # Methods, e.g. `.grain('month')`, outermost first.
-        while (
-            type(call) is ast.Call
-            and type(call.func) is ast.Attribute
-            and call.func.attr in ("grain", "date_part", "descending")
-        ):
-            if call.func.attr == "grain":
-                grain = _constant(call.args[0])
-            elif call.func.attr == "date_part":
-                date_part = _constant(call.args[0])
-            call = call.func.value
-        if type(call) is not ast.Call or type(call.func) is not ast.Name or not call.args:
-            raise _Skip(f"its filter's `{{{{ {jinja} }}}}` isn't a reference")
-        kind = call.func.id
-        name = _constant(call.args[0])
-        keywords = {keyword.arg: keyword.value for keyword in call.keywords}
-        if kind == "TimeDimension" and len(call.args) > 1:
-            grain = _constant(call.args[1])
-        if "time_granularity_name" in keywords:
-            grain = _constant(keywords["time_granularity_name"])
-        if "date_part_name" in keywords:
-            date_part = _constant(keywords["date_part_name"])
-        if kind == "Metric":
+        reference = _parse_reference(jinja, "its filter's", f"{{{{ {jinja} }}}}")
+        if reference.kind == "Metric":
             raise _Skip("filters on metrics aren't converted")
-        if kind not in ("Dimension", "TimeDimension", "Entity"):
-            raise _Skip(f"its filter's `{kind}` isn't a reference")
-        path: list[str] = []
-        if "entity_path" in keywords:
-            entity_path = keywords["entity_path"]
-            if type(entity_path) is not ast.List:
-                raise _Skip(f"its filter's `{{{{ {jinja} }}}}` has an invalid entity path")
-            path = [_constant(element) for element in entity_path.elts]
-        path += name.split(_SEPARATOR)
-        if grain is None and len(path) > 1 and path[-1] in _GRANULARITIES:
-            grain = path.pop()
-        if grain is not None and grain not in _GRANULARITIES:
-            raise _Skip(f"its filter's custom granularity `{grain}` isn't converted")
-        expr = self._resolve(dataset, path, kind == "Entity")
-        if date_part is not None:
-            part = _DATE_PARTS.get(date_part, date_part.upper())
-            extract = exp.Extract(this=exp.var(part), expression=_placeholder("value"))
-            return self._render(extract, value=expr)
-        if grain is not None:
-            return self._truncate(expr, grain)
-        return expr
+        expr = self._resolve(dataset, reference.path, reference.kind == "Entity")
+        return self._apply_grain(expr, reference)
+
+    def _apply_grain(self, expr: str, reference: _Reference) -> str:
+        """Returns `expr`, the SQL of `reference`'s element, at its grain or date part, if any."""
+        if reference.date_part is None and reference.grain is None:
+            return expr
+        return self._render(_apply_grain_to(_placeholder("value"), reference), value=expr)
 
     def _resolve(self, dataset: _Dataset, path: list[str], is_entity: bool) -> str:
         """
@@ -1318,6 +1330,275 @@ class Converter:
                 raise _Skip(f"its filter's `{name}` isn't a dimension")
             entity = step
         return ".".join([self._relationship(model, links[0]), *links[1:], element])
+
+    # Saved queries.
+
+    def _convert_saved_query(self, query: dict[str, Any], roles: set[str]) -> str:
+        """
+        Returns `query`, a saved query, as a query of the constellation, whose `roles` it may
+        read, e.g. `SELECT customer.region AS customer__region, AGG(revenue) AS revenue FROM
+        legacy.metrics GROUP BY ALL`.
+        """
+        params = query.get("query_params") or {}
+        # Legacy queries `metric_time` without a grain at its metrics' coarsest default grain.
+        metric_time_grain = max(
+            (self._get_metric_default_grain(name) for name in params.get("metrics") or []),
+            key=_GRANULARITIES.index,
+            default="day",
+        )
+        # Legacy's column name -> the SQL of the column.
+        columns: dict[str, exp.Expr] = {}
+        # The first `metric_time` column with a grain, and that grain.
+        metric_time: tuple[str, str] | None = None
+        for spec in params.get("group_by") or []:
+            reference = self._add_default_grain(
+                _parse_reference(str(spec), "its group by's", str(spec)), metric_time_grain
+            )
+            if reference.kind == "Metric":
+                raise _Skip(f"its group by `{spec}` is a metric")
+            columns[reference.get_column_name()] = self._resolve_query_reference(reference, roles)
+            if metric_time is None and reference.path == [METRIC_TIME] and reference.grain:
+                metric_time = (reference.get_column_name(), reference.grain)
+        group_by = bool(columns)
+        for name in params.get("metrics") or []:
+            converted = self._metric(name)
+            if converted is None:
+                raise _Skip(f"its metric '{name}' isn't converted")
+            columns[name] = exp.Anonymous(this="AGG", expressions=[exp.column(converted)])
+        if not columns:
+            raise _Skip("it selects nothing")
+        select = exp.select(
+            *(
+                expr
+                if isinstance(expr, exp.Column) and expr.name == name
+                else exp.alias_(expr, name)
+                for name, expr in columns.items()
+            )
+        ).from_(exp.table_(CONSTELLATION, db=NAMESPACE))
+        conditions = [
+            self._convert_query_filter(where, roles) for where in _filters(params.get("where"))
+        ]
+        if conditions:
+            select = select.where(exp.and_(*conditions))
+        if group_by:
+            select.set("group", exp.Group(all=True))
+        order = []
+        for spec in params.get("order_by") or []:
+            reference = self._add_default_grain(
+                _parse_reference(str(spec), "its order by's", str(spec)), metric_time_grain
+            )
+            name = reference.path[0] if reference.kind == "Metric" else reference.get_column_name()
+            if name not in columns:
+                raise _Skip(f"its order by `{spec}` isn't one of its columns")
+            order.append(exp.Ordered(this=exp.column(name), desc=reference.descending))
+        # Legacy lists every period of a cumulative metric's spine, but a metric's PER fill
+        # changes its values, not the query's rows: the query's own fill adds them.
+        metrics = params.get("metrics") or []
+        if metric_time is not None and any(
+            self._reads_cumulative_metric(m, set()) for m in metrics
+        ):
+            fill = self._fill_from_spine(*metric_time)
+            if fill is not None:
+                order = [fill, *(o for o in order if o.this != fill.this)]
+        if order:
+            select = select.order_by(*order)
+        if params.get("limit") is not None:
+            select = select.limit(int(params["limit"]))
+        return self._format_sql(self._checked(select.sql(dialect=self.dialect)))
+
+    def _add_default_grain(self, reference: _Reference, metric_time_grain: str) -> _Reference:
+        """
+        Returns `reference` at its time dimension's default grain if it names neither a grain nor
+        a date part, as legacy MetricFlow queries it, e.g. `TimeDimension('metric_time')` at
+        `metric_time_grain`.
+        """
+        if reference.grain is not None or reference.date_part is not None:
+            return reference
+        if reference.kind not in ("Dimension", "TimeDimension"):
+            return reference
+        if reference.path == [METRIC_TIME]:
+            return replace(reference, grain=metric_time_grain)
+        if len(reference.path) < 2:
+            return reference
+        *_, entity, element = reference.path
+        # Legacy prefixes a dimension with its semantic model's primary entity.
+        for model in self.models.values():
+            if _primary_entity(model) != entity:
+                continue
+            dimension = _find(model.get("dimensions"), element)
+            if dimension is not None and dimension.get("type") == "time":
+                grain = str(
+                    (dimension.get("type_params") or {}).get("time_granularity") or "day"
+                ).lower()
+                if grain in _GRANULARITIES:
+                    return replace(reference, grain=grain)
+                return reference
+        return reference
+
+    def _reads_cumulative_metric(self, name: str, seen: set[str]) -> bool:
+        """Returns whether the metric `name` is cumulative, or reads one through its inputs."""
+        metric = self.metrics.get(name)
+        if metric is None or name in seen:
+            return False
+        seen.add(name)
+        if metric.get("type") == "cumulative":
+            return True
+        params = metric.get("type_params") or {}
+        inputs = [
+            params.get("numerator"),
+            params.get("denominator"),
+            *(params.get("metrics") or []),
+        ]
+        return any(
+            self._reads_cumulative_metric(metric_input["name"], seen)
+            for metric_input in inputs
+            if metric_input
+        )
+
+    def _fill_from_spine(self, column: str, grain: str) -> exp.Ordered | None:
+        """
+        Returns an order by `column`, `metric_time` at `grain`, that fills it with every period of
+        the time spine, e.g. `metric_time__month WITH FILL FROM (SELECT DISTINCT
+        DATE_TRUNC('MONTH', date_day) FROM legacy.time_spine__day)`, or None without a spine.
+        """
+        # Only the fragment's spines, as it's already built: the coarsest one as fine as `grain`.
+        spines = [
+            g
+            for g in self.spine_datasets
+            if _unit(g) in _GRANULARITIES
+            and _GRANULARITIES.index(_unit(g)) <= _GRANULARITIES.index(grain)
+        ]
+        if not spines:
+            return None
+        spine_grain = max(spines, key=lambda g: _GRANULARITIES.index(_unit(g)))
+        spine = self.spine_datasets[spine_grain]
+        values = (
+            exp.select(
+                exp.TimestampTrunc(
+                    this=exp.column(spine["primary_key"][0]), unit=exp.var(grain.upper())
+                )
+            )
+            .distinct()
+            .from_(exp.to_table(spine["name"], dialect=self.dialect))
+        )
+        return exp.Ordered(
+            this=exp.column(column), with_fill=exp.WithFill(from_=exp.Subquery(this=values))
+        )
+
+    def _get_metric_default_grain(self, name: str) -> str:
+        """
+        Returns the grain legacy MetricFlow queries the metric `name`'s `metric_time` at by default:
+        its `time_granularity`, else day or the coarsest grain of its aggregation time dimensions,
+        whichever is coarser.
+        """
+        metric = self.metrics.get(name) or {}
+        if metric.get("time_granularity"):
+            grain = str(metric["time_granularity"]).lower()
+            if grain not in _GRANULARITIES:
+                raise _Skip(f"its metric '{name}''s custom granularity `{grain}` isn't converted")
+            return grain
+        return max(("day", *self._find_agg_time_grains(metric, set())), key=_GRANULARITIES.index)
+
+    def _find_agg_time_grains(self, metric: dict[str, Any], seen: set[str]) -> set[str]:
+        """Returns the grains of the aggregation time dimensions `metric` reads, through its inputs."""
+        if not metric or metric.get("name") in seen:
+            return set()
+        seen.add(str(metric.get("name")))
+        params = metric.get("type_params") or {}
+        cumulative = params.get("cumulative_type_params") or {}
+        inputs = [
+            params.get("numerator"),
+            params.get("denominator"),
+            cumulative.get("metric"),
+            *(params.get("metrics") or []),
+        ]
+        grains: set[str] = set()
+        for metric_input in inputs:
+            if metric_input:
+                inner = self.metrics.get(metric_input["name"]) or {}
+                grains |= self._find_agg_time_grains(inner, seen)
+        measure = params.get("measure")
+        aggregation: _Aggregation | None = None
+        if measure is not None:
+            aggregation = self.aggregations.get(measure["name"])
+        elif metric.get("type") == "simple":
+            try:
+                aggregation = self._metric_aggregation(metric)
+            except _Skip:
+                aggregation = None
+        model = self.models.get(aggregation.model) if aggregation is not None else None
+        if aggregation is not None and model is not None and aggregation.agg_time_dimension:
+            dimension = _find(model.get("dimensions"), aggregation.agg_time_dimension) or {}
+            grain = str(
+                (dimension.get("type_params") or {}).get("time_granularity") or "day"
+            ).lower()
+            if grain in _GRANULARITIES:
+                grains.add(grain)
+        return grains
+
+    def _convert_query_filter(self, where: str, roles: set[str]) -> exp.Expr:
+        """
+        Returns a saved query's where template as SQL on the constellation, e.g. `customer.region =
+        'EU'`.
+        """
+        # Placeholder's name -> the SQL of the reference it stands in for.
+        references: dict[str, exp.Expr] = {}
+
+        def replace(match: re.Match[str]) -> str:
+            reference = _parse_reference(match.group(1), "its filter's", match.group(0))
+            if reference.kind == "Metric":
+                raise _Skip("filters on metrics aren't converted")
+            name = _PLACEHOLDER.format(len(references))
+            references[name] = self._resolve_query_reference(reference, roles)
+            return name
+
+        sql = _JINJA.sub(replace, where)
+        try:
+            condition = sqlglot.parse_one(sql, read=self.dialect)
+        except SqlglotError as error:
+            raise _Skip(f"its filter `{where}` doesn't parse: {error}") from None
+
+        def fill(node: exp.Expr) -> exp.Expr:
+            if isinstance(node, exp.Column) and not node.table and node.name in references:
+                return references[node.name].copy()
+            return node
+
+        return condition.transform(fill)
+
+    def _resolve_query_reference(self, reference: _Reference, roles: set[str]) -> exp.Expr:
+        """
+        Returns a saved query's reference as SQL on the constellation, whose `roles` it may read,
+        e.g. `Dimension('customer__region')` is `customer.region`, `Entity('customer')` is
+        `customer.id`, and `TimeDimension('metric_time', 'day')` is `DATE_TRUNC('DAY',
+        metric_time)`.
+        """
+        *links, element = reference.path
+        name = _SEPARATOR.join(reference.path)
+        # A converted entity's reference is a struct of its key: legacy's column is the key.
+        key = [_ID] if reference.kind == "Entity" and element in self.entities else []
+        if not links:
+            is_role = element == METRIC_TIME or reference.kind == "Entity"
+            if not is_role or element not in roles:
+                raise _Skip(f"its `{name}` isn't a role of the constellation")
+            return _apply_grain_to(_build_column([element, *key]), reference)
+        # A dimension of a semantic model without its primary entity's key is a role of its own,
+        # even if no semantic model makes that entity a role, e.g. one with only `primary_entity`.
+        if len(links) == 1 and element in roles and reference.kind != "Entity":
+            for model in self.models.values():
+                if _primary_entity(model) == links[0] and element in self.dimension_roles.get(
+                    model["name"], {}
+                ):
+                    return _apply_grain_to(_build_column([element]), reference)
+        if links[0] not in roles:
+            raise _Skip(f"its `{name}` isn't reachable from the constellation")
+        # Each step must be an attribute of the entity before it, e.g. `listing.user.home_state`.
+        entity = links[0]
+        for step in [*links[1:], element]:
+            converted = self.entities.get(entity) or {}
+            if step not in {attribute["name"] for attribute in converted.get("attributes", [])}:
+                raise _Skip(f"its `{name}` isn't a dimension")
+            entity = step
+        return _apply_grain_to(_build_column([*reference.path, *key]), reference)
 
     # SQL.
 
@@ -1497,10 +1778,92 @@ def _placeholder(name: str) -> exp.Column:
     return exp.column(_PLACEHOLDER.format(name))
 
 
-def _constant(node: ast.expr) -> str:
+def _build_column(path: list[str]) -> exp.Expr:
+    """
+    A column of a role, or a field of it, by its path, e.g. `['listing', 'user', 'home_state']`
+    is `listing.user.home_state`, as the main dialect parses it.
+    """
+    # sqlglot reads a dotted name's last four parts at most as catalog, db, table and column, and
+    # any after them as fields.
+    head, fields = path[:4], path[4:]
+    *qualifiers, name = head
+    table, db, catalog = [*reversed(qualifiers), None, None, None][:3]
+    return exp.column(name, table=table, db=db, catalog=catalog, fields=fields or None)
+
+
+def _apply_grain_to(node: exp.Expr, reference: _Reference) -> exp.Expr:
+    """Returns `node`, the SQL of `reference`'s element, at its grain or date part, if any."""
+    if reference.date_part is not None:
+        part = _DATE_PARTS.get(reference.date_part, reference.date_part.upper())
+        return exp.Extract(this=exp.var(part), expression=node)
+    if reference.grain is not None:
+        return exp.TimestampTrunc(this=node, unit=exp.var(reference.grain.upper()))
+    return node
+
+
+def _constant(node: ast.expr, owner: str = "its filter's") -> str:
     if type(node) is not ast.Constant or type(node.value) is not str:
-        raise _Skip("its filter's reference arguments must be strings")
+        raise _Skip(f"{owner} reference arguments must be strings")
     return node.value
+
+
+def _parse_reference(jinja: str, owner: str, text: str) -> _Reference:
+    """
+    Parses a legacy reference, e.g. `Dimension('listing__country').grain('month')`. A warning
+    names its `owner`, e.g. "its filter's", and shows it as `text`, e.g. `{{ ... }}`.
+    """
+    try:
+        call = ast.parse(jinja.strip(), mode="eval").body
+    except SyntaxError:
+        raise _Skip(f"{owner} `{text}` isn't a reference") from None
+    grain: str | None = None
+    date_part: str | None = None
+    descending = False
+    # Methods, e.g. `.grain('month')`, outermost first.
+    while (
+        type(call) is ast.Call
+        and type(call.func) is ast.Attribute
+        and call.func.attr in ("grain", "date_part", "descending")
+    ):
+        if call.func.attr == "grain":
+            grain = _constant(call.args[0], owner)
+        elif call.func.attr == "date_part":
+            date_part = _constant(call.args[0], owner)
+        else:
+            argument = call.args[0] if call.args else None
+            descending = (
+                argument is None or type(argument) is not ast.Constant or argument.value is True
+            )
+        call = call.func.value
+    if type(call) is not ast.Call or type(call.func) is not ast.Name or not call.args:
+        raise _Skip(f"{owner} `{text}` isn't a reference")
+    kind = call.func.id
+    if kind not in ("Dimension", "TimeDimension", "Entity", "Metric"):
+        raise _Skip(f"{owner} `{kind}` isn't a reference")
+    name = _constant(call.args[0], owner)
+    keywords = {keyword.arg: keyword.value for keyword in call.keywords}
+    if kind == "TimeDimension" and len(call.args) > 1:
+        grain = _constant(call.args[1], owner)
+    if "time_granularity_name" in keywords:
+        grain = _constant(keywords["time_granularity_name"], owner)
+    if "date_part_name" in keywords:
+        date_part = _constant(keywords["date_part_name"], owner)
+    if kind == "Metric":
+        return _Reference(kind, [name], descending=descending)
+    path: list[str] = []
+    if "entity_path" in keywords:
+        entity_path = keywords["entity_path"]
+        if type(entity_path) is not ast.List:
+            raise _Skip(f"{owner} `{text}` has an invalid entity path")
+        path = [_constant(element, owner) for element in entity_path.elts]
+    path += name.split(_SEPARATOR)
+    if grain is None and len(path) > 1 and path[-1] in _GRANULARITIES:
+        grain = path.pop()
+    if grain is not None:
+        grain = grain.lower()
+        if grain not in _GRANULARITIES:
+            raise _Skip(f"{owner} custom granularity `{grain}` isn't converted")
+    return _Reference(kind, path, grain, date_part.lower() if date_part else None, descending)
 
 
 def _filters(where: dict[str, Any] | None) -> list[str]:

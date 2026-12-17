@@ -82,3 +82,12 @@ metrics:
         - name: revenue
           alias: revenue_last_week
           offset_window: 1 week
+
+# Converted to a view of the same name, as it has no exports.
+saved_queries:
+  - name: revenue_by_region
+    query_params:
+      metrics: [revenue, revenue_per_order]
+      group_by:
+        - Dimension('customer__region')
+        - Entity('customer')

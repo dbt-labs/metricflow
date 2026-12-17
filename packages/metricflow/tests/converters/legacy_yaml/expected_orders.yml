@@ -1,7 +1,6 @@
 # MetricFlow v1 semantics of the shop's orders and customers, in dbt's shorthand forms.
 version: 2
 
-# Converted by `metricflow-serve convert-legacy-yaml` from this file's MetricFlow v1 YAML.
 knowledge:
   datasets:
     - name: legacy.orders

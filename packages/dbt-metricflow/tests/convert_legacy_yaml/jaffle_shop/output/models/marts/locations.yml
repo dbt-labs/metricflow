@@ -8,7 +8,6 @@ models:
       - name: opened_date
       - name: tax_rate
 
-# Converted by `metricflow-serve convert-legacy-yaml` from this file's MetricFlow v1 YAML.
 knowledge:
   datasets:
     - name: legacy.locations

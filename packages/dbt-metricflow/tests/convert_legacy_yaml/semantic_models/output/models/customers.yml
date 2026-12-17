@@ -9,7 +9,6 @@ models:
       - name: plan
         description: The customer's subscription plan.
 
-# Converted by `metricflow-serve convert-legacy-yaml` from this file's MetricFlow v1 YAML.
 knowledge:
   datasets:
     - name: legacy.customers
