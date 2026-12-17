@@ -36,7 +36,12 @@ knowledge:
           expr: CAST(AGG(revenue) AS DOUBLE) / NULLIF(CAST(AGG(order_count) AS DOUBLE), 0)
         - name: revenue_growth
           label: revenue_growth
-          expr: AGG(revenue) - AGG(orders__offset_1_week.msr_revenue)
+          expr: |-
+            CASE
+              WHEN AGG(revenue) IS NULL OR AGG(orders__offset_1_week.msr_revenue) IS NULL
+              THEN NULL
+              ELSE AGG(revenue) - AGG(orders__offset_1_week.msr_revenue)
+            END
         - name: line_count
           label: line_count
           expr: AGG(order_lines.msr_line_count)

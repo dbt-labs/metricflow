@@ -52,9 +52,13 @@ The legacy concepts map onto the fragment's as follows:
   keep theirs. One of a cumulative metric fills its `metric_time` from the time spine, e.g. `ORDER
   BY metric_time__day WITH FILL FROM (...)`, so it lists every period, as legacy MetricFlow's
   does. Else each saved query is a warning.
+- A derived metric's sum or difference is NULL when a term is, as legacy MetricFlow's is, e.g.
+  `CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE a - b END`, where MetricFlow SQL counts a NULL
+  term as 0.
 
 Expressions are in the warehouse's dialect, as are the legacy manifest's, which are kept as they
-are written; sqlglot writes what the conversion adds, e.g. `ARG_MAX` or `MAX_BY`.
+are written, apart from a derived metric's sums; sqlglot writes what the conversion adds, e.g.
+`ARG_MAX` or `MAX_BY`.
 """
 
 from __future__ import annotations
@@ -303,6 +307,23 @@ def _unit(granularity: str) -> str:
 
 def _fill_nulls(expr: str, fill_nulls_with: int | None) -> str:
     return expr if fill_nulls_with is None else f"COALESCE({expr}, {fill_nulls_with})"
+
+
+def _in_sum(node: exp.Expr) -> bool:
+    """Whether `node` is a term of a sum or difference, through parentheses, e.g. `a + b` in `(a + b) - c`."""
+    parent = node.parent
+    while isinstance(parent, exp.Paren):
+        parent = parent.parent
+    return isinstance(parent, exp.Add | exp.Sub)
+
+
+def _terms(node: exp.Add | exp.Sub) -> list[exp.Expr]:
+    """The terms of a sum or difference and the ones nested in it, e.g. `a`, `b` and `c` of `(a + b) - c`."""
+    terms: list[exp.Expr] = []
+    for operand in (node.this, node.expression):
+        inner = operand.unnest()
+        terms += _terms(inner) if isinstance(inner, exp.Add | exp.Sub) else [operand]
+    return terms
 
 
 class Converter:
@@ -1119,13 +1140,34 @@ class Converter:
             inputs[alias] = self._parenthesized(
                 self._input(metric_input, filters, f"{name}{_SEPARATOR}{alias}", offset)
             )
-        expr = self._checked(str(params.get("expr") or ""))
+        expr = self._null_propagating(str(params.get("expr") or ""))
         columns = {
             column.name for column in self._parse(expr).find_all(exp.Column) if not column.table
         }
         return self._replace_names(
             expr, lambda column: inputs[column] if column in inputs and column in columns else None
         )
+
+    def _null_propagating(self, expr: str) -> str:
+        """
+        `expr` with each sum or difference NULL when a term is, as legacy MetricFlow's are, e.g.
+        `CASE WHEN a IS NULL OR b IS NULL THEN NULL ELSE a - b END` for `a - b`. MetricFlow SQL
+        counts a NULL term of a metric's sum as 0, so a month without revenue would grow -100%.
+        """
+        tree = self._parse(expr)
+        # Deepest first, so a sum inside a term, e.g. in `f(a + b) - c`, is a term already.
+        tops = [node for node in tree.find_all(exp.Add, exp.Sub, bfs=False) if not _in_sum(node)]
+        if not tops:
+            return expr
+        for top in reversed(tops):
+            terms = [term for term in _terms(top) if not isinstance(term, exp.Literal)]
+            if terms:
+                condition = exp.or_(*(term.copy().is_(exp.null()) for term in terms))
+                case = exp.case().when(condition, exp.null()).else_(top.copy())
+                tree = case if top is tree else tree
+                top.replace(case)
+        # Function names as written, as a quoted one, e.g. `"Scaled"(x)`, is case-sensitive.
+        return tree.sql(dialect=self.dialect, normalize_functions=False)
 
     def _single_aggregation(
         self, metric: dict[str, Any], filters: list[str]

@@ -69,7 +69,11 @@ knowledge:
           description: Percentage growth of revenue compared to 1 month ago. Excludes tax.
           expr: |-
             (
-              AGG(revenue) - AGG(order_items__offset_1_month.msr_revenue)
+              CASE
+                WHEN AGG(revenue) IS NULL OR AGG(order_items__offset_1_month.msr_revenue) IS NULL
+                THEN NULL
+                ELSE AGG(revenue) - AGG(order_items__offset_1_month.msr_revenue)
+              END
             ) * 100 / AGG(order_items__offset_1_month.msr_revenue)
         - name: order_cost
           label: Order Cost
@@ -78,7 +82,12 @@ knowledge:
         - name: order_gross_profit
           label: Order Gross Profit
           description: Gross profit from each order.
-          expr: AGG(revenue) - AGG(order_cost)
+          expr: |-
+            CASE
+              WHEN AGG(revenue) IS NULL OR AGG(order_cost) IS NULL
+              THEN NULL
+              ELSE AGG(revenue) - AGG(order_cost)
+            END
         - name: cumulative_revenue
           label: Cumulative Revenue (All Time)
           description: The cumulative revenue for all orders.
