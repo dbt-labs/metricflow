@@ -17,7 +17,7 @@ classifiers = [
 dependencies = [
     "jinja2>=3.1",
     "msgspec>=0.19",
-    "sqlglot[c]>=30.38.0",
+    "sqlglot[c]>=30.41.0",
     "wenmode>=0.15.2",
 ]
 
