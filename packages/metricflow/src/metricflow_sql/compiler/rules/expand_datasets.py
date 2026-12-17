@@ -173,6 +173,13 @@ def _unnested_path(select: exp.Select) -> exp.Column | exp.Dot | None:
     return None
 
 
+def _projection_at(select: exp.Select, grouping: exp.Expr) -> exp.Expr:
+    """A position, e.g. ROLLUP (1, 2), is its projection's."""
+    if grouping.is_int and 0 < int(grouping.name) <= len(select.expressions):
+        return cast(exp.Expr, select.expressions[int(grouping.name) - 1]).unalias()
+    return grouping
+
+
 def _in_subquery(node: exp.Expr) -> bool:
     """Whether `node` is inside a query nested in the expression being expanded."""
     parent = node.parent
@@ -458,18 +465,13 @@ class ExpandDatasetsRule:
         apart: a set with one of them and not the other would group by both. Then each set is a
         select of its own, expanded in its own context, and their rows are the query's.
         """
+        self._read_measures(select, ctx)
         group = select.args.get("group")
         sets = normalize_group(group) if group is not None else []
         if len(sets) < 2:
             return self._expand_scope(select, ctx)
-        # A position, e.g. ROLLUP (1, 2), is its projection's.
         sets = [
-            tuple(
-                select.expressions[int(grouping.name) - 1].unalias()
-                if grouping.is_int and 0 < int(grouping.name) <= len(select.expressions)
-                else grouping
-                for grouping in grouping_set
-            )
+            tuple(_projection_at(select, grouping) for grouping in grouping_set)
             for grouping_set in sets
         ]
         apart = context(select)
@@ -831,13 +833,114 @@ class ExpandDatasetsRule:
         self._with_windows(root, spine)
         fill.args["with_fill"].set("from_", exp.Subquery(this=spine))
 
+    def _measure(self, node: exp.Expr, ctx: ExpandContext) -> Calculation | None:
+        """The aggregate calculation that `node` names, if it's a field of a source, else None."""
+        if not isinstance(node, exp.Column):
+            return None
+        if node.table != ctx.alias and node.table not in ctx.datasets_by_alias:
+            return None
+        column_ctx = self._context_for_alias(ctx, node.table)
+        field = self._get_field(column_ctx, column_ctx.dataset, node.this, node.table)
+        if isinstance(field, Calculation) and projection_has_aggregate(field.expr):
+            return field
+        return None
+
+    def _read_measures(self, select: exp.Select, ctx: ExpandContext) -> None:
+        """
+        Reads an aggregate calculation as AGG where a client treats it as a column of numbers.
+
+        Grouped by, it's its group's value, which is the same for every row of the group, so it
+        groups nothing: `SELECT channel, count ... GROUP BY 1, 2` is
+        `SELECT channel, AGG(count) ... GROUP BY 1`, and `SELECT count ... GROUP BY 1` is
+        `SELECT AGG(count) ... GROUP BY ()`.
+
+        Aggregated, its value for each row aggregates to AGG only when the aggregate adds up
+        what the calculation does: SUM of a SUM or COUNT, MAX of a MAX and MIN of a MIN. Over no
+        rows, it's AGG's value, e.g. a count of 0. Any other, e.g. SUM of a COUNT(DISTINCT) or of
+        an AVG, or of a calculation the caller reads masked, has no value to give, and fails.
+        """
+        group = select.args.get("group")
+        grouped: list[exp.Expr] = []
+        # A bare GROUP BY ALL lists no keys; with keys, ALL is only a quantifier, e.g. Trino's.
+        if isinstance(group, exp.Group):
+            keys: list[exp.Expr] = []
+            for key in group.expressions:
+                (keys if self._measure(key, ctx) is None else grouped).append(key)
+            for clause in keys:
+                if not isinstance(clause, exp.GroupingSets | exp.Cube | exp.Rollup):
+                    continue
+                for grouping_set in normalize_group(exp.Group(expressions=[clause])):
+                    for written in grouping_set:
+                        key = _projection_at(select, written)
+                        if self._measure(key, ctx) is not None:
+                            self._fail(
+                                ctx,
+                                "Unsupported query - GROUPING SETS, CUBE and ROLLUP can't group "
+                                "by an aggregate calculation: read it with AGG",
+                                key,
+                            )
+            if grouped:
+                group.set("expressions", keys or [exp.Tuple()])
+                if not keys:
+                    group.set("all", None)
+
+        def read(node: exp.Expr) -> exp.Expr:
+            # A subquery's own columns are its scope's, which is expanded first.
+            if node.find_ancestor(exp.Query) is not select:
+                return node
+            # In an aggregate or its FILTER, it's a row's value, which has none.
+            if node in grouped and node.find_ancestor(exp.AggFunc, exp.Filter, exp.Query) is select:
+                return exp.Agg(this=node.copy())
+            outer = node.parent if isinstance(node.parent, exp.Filter) else node
+            if (
+                isinstance(node, exp.Sum | exp.Max | exp.Min)
+                and not isinstance(outer.parent, exp.Window)
+                and not node.expressions
+                and (measure := self._measure(node.this, ctx)) is not None
+            ):
+                inner = measure.expr.this if isinstance(measure.expr, exp.Filter) else measure.expr
+                adds_up = (exp.Sum, exp.Count) if isinstance(node, exp.Sum) else type(node)
+                column_ctx = self._context_for_alias(ctx, node.this.table)
+                permission = (
+                    None
+                    if column_ctx.physical or column_ctx.trusted
+                    else self._permission(column_ctx, measure.permissions, node.this.table)
+                )
+                if (
+                    not isinstance(inner, adds_up)
+                    or isinstance(inner.this, exp.Distinct)
+                    or per_argument(inner) is not None
+                    or is_aggregate_expression(inner.this)
+                    or (permission is not None and permission.mask is not None)
+                ):
+                    self._fail(
+                        ctx,
+                        "Only AGG can aggregate an aggregate calculation, or SUM one that sums "
+                        "or counts, MAX one that takes a MAX and MIN one that takes a MIN",
+                        node,
+                    )
+                return exp.Agg(this=node.this.copy())
+            return node
+
+        select.set(
+            "expressions",
+            [projection.transform(read, copy=False) for projection in select.expressions],
+        )
+
     def _expand_grouping(
         self, grouping: exp.Expr, ctx: ExpandContext, bodies: dict[exp.Expr, exp.Expr]
     ) -> exp.Expr:
         known = bodies.get(grouping)
         expanded = known.copy() if known is not None else self._expand_expr(grouping, ctx)
-        # A relationship with no value expands to NULL, which has nothing to group by.
+        # A relationship with no value expands to NULL, which has nothing to group by, and so
+        # does an aggregate calculation outside AGG.
         if isinstance(expanded, exp.Null) and not isinstance(grouping, exp.Null):
+            if is_aggregate_expression(self._expand_expr(grouping.copy(), ctx, agg=True)):
+                self._fail(
+                    ctx,
+                    "Unsupported query - GROUP BY an aggregate calculation: read it with AGG",
+                    grouping,
+                )
             self._fail(
                 ctx,
                 "Unsupported query - GROUP BY a relationship is not supported yet, group by one of its fields",
