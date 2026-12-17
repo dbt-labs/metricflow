@@ -135,6 +135,7 @@ class Compiler:
     def __init__(
         self,
         cluster: Cluster | None = None,
+        rewrite_rules: Sequence[OptimizerFn] = (),
         analyzer_rules: Sequence[OptimizerFn] = ANALYZER_RULES,
         planner_rules: Sequence[OptimizerFn] = PLANNER_RULES,
         catalog: str | None = None,
@@ -144,12 +145,21 @@ class Compiler:
         engine_dialects: Mapping[str, str] | None = None,
         normalization_strategy: NormalizationStrategy | None = None,
     ) -> None:
-        """`engine_dialects` is the SQL dialect of each engine a plan can name, e.g.
+        """A statement compiles in three phases of rules: `rewrite_rules`, then `analyzer_rules`,
+        then `planner_rules`. Each rule takes the arguments it names, e.g. `dialect` or `db`.
+
+        `rewrite_rules` rewrite each parsed statement before it's checked as a query, e.g. Trino's
+        `SHOW TABLES` into its `information_schema` query, as Trino's own statement rewrite does.
+        They're passed `dialect` (the one the SQL was parsed with), and `catalog` and `db` (the
+        compile's defaults, as identifier SQL), and return the statement or its replacement.
+
+        `engine_dialects` is the SQL dialect of each engine a plan can name, e.g.
         `{"metadata": <its dialect>}`; the warehouse's is `output_dialect`.
 
         `normalization_strategy` matches names in queries to the registry's model names.
         Queries against registered metadata tables use case-insensitive names, including aliases."""
         self.cluster = cluster or Cluster()
+        self.rewrite_rules = rewrite_rules
         self.analyzer_rules = analyzer_rules
         self.planner_rules = planner_rules
         self.catalog = catalog
@@ -247,6 +257,14 @@ class Compiler:
                         pass
                     case _:
                         raise ValueError("EXPLAIN supports only one query statement")
+        if self.rewrite_rules:
+            arguments = {"dialect": input_dialect, "catalog": default_catalog, "db": default_db}
+            for i, statement in enumerate(expressions):
+                if statement is not None:
+                    rewritten: exp.Expr = statement
+                    for rule in self.rewrite_rules:
+                        rewritten = _apply(rule, rewritten, arguments)
+                    expressions[i] = rewritten
         if read_only:
             match expressions:
                 case [exp.Query() | exp.Values()]:
