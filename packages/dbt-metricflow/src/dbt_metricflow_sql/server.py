@@ -7,7 +7,8 @@ The protocol a server command follows, e.g. metricflow-sql's `metricflow-serve`:
 - Once it's listening, it prints a JSON object with the `port` it listens on, and optionally its
   `host`, as a line of stdout, e.g. `{"host": "127.0.0.1", "port": 54321}`. Other lines are
   ignored.
-- It exits when its stdin closes, or on SIGTERM.
+- It exits when its stdin closes. One that doesn't is sent SIGTERM, then SIGKILL; on Windows, it's
+  killed with `taskkill`.
 
 The same command converts a legacy MetricFlow semantic manifest, run with
 `convert-legacy <manifest> <fragment> --bundle <name> --dialect <dialect>` appended: it writes the
@@ -18,6 +19,7 @@ parse doesn't run it again.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -25,6 +27,7 @@ import os
 import queue
 import signal
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -47,6 +50,8 @@ _CONVERT_TIMEOUT_SECONDS = 120
 _CONVERT_CACHE = "cache.json"
 # Changes when the cache's key or contents do, so an older cache is never read as current.
 _CONVERT_CACHE_VERSION = 1
+# Windows' counterpart of a new session, for `Popen`'s `creationflags`.
+_NEW_PROCESS_GROUP = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
 
 
 class ServerProcess:
@@ -74,7 +79,8 @@ class ServerProcess:
                 stdout=subprocess.PIPE,
                 stderr=self._log_file,
                 # Its own process group, so stopping it stops what it runs, e.g. `uv run`'s child.
-                start_new_session=True,
+                start_new_session=sys.platform != "win32",
+                creationflags=_NEW_PROCESS_GROUP,
             )
         except OSError as error:
             self._log_file.close()
@@ -109,15 +115,7 @@ class ServerProcess:
                 process.stdin.close()
                 process.wait(_STOP_TIMEOUT_SECONDS)
             except (OSError, subprocess.TimeoutExpired):
-                for sig in (signal.SIGTERM, signal.SIGKILL):
-                    try:
-                        os.killpg(process.pid, sig)
-                        process.wait(_STOP_TIMEOUT_SECONDS)
-                        break
-                    except ProcessLookupError:
-                        break
-                    except subprocess.TimeoutExpired:
-                        continue
+                _kill(process)
         else:
             # Let a failed start's exit code be read.
             process.wait()
@@ -130,6 +128,36 @@ class ServerProcess:
         if not lines:
             return f" (log: {self._log})"
         return f"; its log, {self._log}, ends:\n" + "\n".join(lines)
+
+
+def _kill(process: subprocess.Popen[bytes]) -> None:
+    """Stops `process` and what it runs, e.g. `uv run`'s child, as it didn't exit by itself."""
+    if sys.platform == "win32":
+        # Windows has no process group signals: `taskkill /T` stops the process's tree, and `/F`
+        # forcibly, as a console-less process can't be asked to exit.
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(process.pid)],
+                capture_output=True,
+                timeout=_STOP_TIMEOUT_SECONDS,
+                check=False,
+            )
+        # Its tree may already be gone, or `taskkill` may not have run: this stops the process.
+        process.kill()
+        try:
+            process.wait(_STOP_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            logger.warning("the server, process %d, didn't stop", process.pid)
+        return
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(process.pid, sig)
+            process.wait(_STOP_TIMEOUT_SECONDS)
+            break
+        except ProcessLookupError:
+            break
+        except subprocess.TimeoutExpired:
+            continue
 
 
 def _read_address(stdout: IO[bytes], addresses: queue.Queue[dict[str, Any] | None]) -> None:

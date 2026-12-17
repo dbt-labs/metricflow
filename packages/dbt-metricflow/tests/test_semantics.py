@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
+import os
 from importlib import metadata
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -804,3 +806,84 @@ def test_disabled_model_without_dataset_does_not_filter_index(
     assert result.success, result.exception
     (index,) = _document(project, "shop/models/search.json")["indexes"]
     assert index["source"] == "documents"
+
+
+def test_write_bundle_replaces_only_what_changed(tmp_path: Path) -> None:
+    directory = tmp_path / "metricflow"
+    semantics.write_bundle(
+        {"fragment.json": b"{}", "shop/models/schema.json": b"1", "old/stale.json": b"x"},
+        directory,
+    )
+    unchanged = directory / "fragment.json"
+    # An mtime no write would set, so a rewrite shows.
+    os.utime(unchanged, ns=(0, 0))
+
+    semantics.write_bundle(
+        {"fragment.json": b"{}", "shop/models/schema.json": b"2", "new.json": b"3"}, directory
+    )
+
+    assert sorted(path.relative_to(directory).as_posix() for path in directory.rglob("*")) == [
+        "fragment.json",
+        "new.json",
+        "shop",
+        "shop/models",
+        "shop/models/schema.json",
+    ]
+    assert (directory / "shop/models/schema.json").read_bytes() == b"2"
+    assert unchanged.stat().st_mtime_ns == 0
+
+
+def test_write_bundle_swaps_a_file_and_a_directory(tmp_path: Path) -> None:
+    directory = tmp_path / "metricflow"
+    semantics.write_bundle({"a": b"file", "b/c.json": b"1"}, directory)
+
+    semantics.write_bundle({"a/c.json": b"2", "b": b"file"}, directory)
+
+    assert Bundle.from_directory(directory).files == {"a/c.json": b"2", "b": b"file"}
+
+
+def test_bundle_writes_retry_while_windows_holds_a_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(semantics, "_WINDOWS", True)
+    monkeypatch.setattr(semantics, "_LOCK_RETRY_INTERVAL_SECONDS", 0)
+    failures = [PermissionError(13, "Access is denied"), OSError(errno.ENOTEMPTY, "not empty")]
+    calls = []
+
+    def action() -> None:
+        calls.append(None)
+        if failures:
+            raise failures.pop(0)
+
+    semantics._retry_on_windows_lock(action)  # noqa: SLF001
+
+    assert len(calls) == 3
+
+
+def test_bundle_writes_fail_at_once_off_windows_or_for_other_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def denied() -> None:
+        raise PermissionError(13, "Permission denied")
+
+    def missing() -> None:
+        raise FileNotFoundError(2, "No such file")
+
+    monkeypatch.setattr(semantics, "_WINDOWS", False)
+    with pytest.raises(PermissionError):
+        semantics._retry_on_windows_lock(denied)  # noqa: SLF001
+    monkeypatch.setattr(semantics, "_WINDOWS", True)
+    with pytest.raises(FileNotFoundError):
+        semantics._retry_on_windows_lock(missing)  # noqa: SLF001
+
+
+def test_bundle_writes_give_up_once_windows_holds_a_file_too_long(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(semantics, "_WINDOWS", True)
+    monkeypatch.setattr(semantics, "_LOCK_RETRY_SECONDS", 0.05)
+    monkeypatch.setattr(semantics, "_LOCK_RETRY_INTERVAL_SECONDS", 0.01)
+
+    def denied() -> None:
+        raise PermissionError(13, "Access is denied")
+
+    with pytest.raises(PermissionError):
+        semantics._retry_on_windows_lock(denied)  # noqa: SLF001

@@ -53,10 +53,13 @@ so it's kept from rendering nodes' dataset and column fields (see `skip_renderin
 
 from __future__ import annotations
 
+import errno
 import io
 import json
 import logging
+import os
 import posixpath
+import time
 import zipfile
 from collections.abc import Callable, Iterable
 from copy import copy
@@ -265,17 +268,60 @@ def zip_bundle(files: Files) -> bytes:
 
 
 def write_bundle(files: Files, directory: Path) -> None:
-    """Replaces what's in `directory`, creating it if needed, with `files`."""
+    """
+    Replaces what's in `directory`, creating it if needed, with `files`.
+
+    It removes only what isn't in `files`, and writes only the files whose content changed, rather
+    than emptying the directory and writing it again. On Windows another program, e.g. a virus
+    scanner, a search indexer or a sync client, often opens a file just after it's written; until it
+    lets go, the file can't be removed, nor its name reused. So each removal and write is also
+    retried for a while before it fails.
+    """
     directory.mkdir(parents=True, exist_ok=True)
+    wanted = {directory / path for path in files}
+    # Every wanted file's directories, up to `directory`, which stay.
+    parents = {parent for file in wanted for parent in file.parents}
+    # Deepest first, so a directory is emptied before it's removed.
     for existing in sorted(directory.rglob("*"), reverse=True):
-        if existing.is_dir():
-            existing.rmdir()
-        else:
-            existing.unlink()
+        if existing.is_dir() and not existing.is_symlink():
+            if existing not in parents:
+                _retry_on_windows_lock(existing.rmdir)
+        elif existing not in wanted:
+            _retry_on_windows_lock(existing.unlink)
     for path, content in files.items():
         file = directory / path
+        try:
+            if file.read_bytes() == content:
+                continue
+        except OSError:
+            pass
         file.parent.mkdir(parents=True, exist_ok=True)
-        file.write_bytes(content)
+        _retry_on_windows_lock(lambda file=file, content=content: file.write_bytes(content))
+
+
+# How long a removal or write in the bundle's directory is retried before it fails, and how long it
+# waits between tries.
+_LOCK_RETRY_SECONDS = 5.0
+_LOCK_RETRY_INTERVAL_SECONDS = 0.1
+_WINDOWS = os.name == "nt"
+
+
+def _retry_on_windows_lock(action: Callable[[], object]) -> None:
+    """
+    Runs `action`, retrying it for up to `_LOCK_RETRY_SECONDS` while it fails as a file another
+    program holds open fails on Windows: `PermissionError`, or for a directory whose files are still
+    being removed, not being empty. Elsewhere, and once the time is up, the error is raised.
+    """
+    deadline = time.monotonic() + _LOCK_RETRY_SECONDS
+    while True:
+        try:
+            action()
+            return
+        except OSError as error:
+            locked = isinstance(error, PermissionError) or error.errno == errno.ENOTEMPTY
+            if not _WINDOWS or not locked or time.monotonic() >= deadline:
+                raise
+        time.sleep(_LOCK_RETRY_INTERVAL_SECONDS)
 
 
 def _schema_files(manifest: Manifest) -> list[SchemaSourceFile]:
