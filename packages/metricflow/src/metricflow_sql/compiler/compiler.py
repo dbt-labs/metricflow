@@ -45,6 +45,7 @@ from metricflow_sql.compiler.rules.expand_metadata import ENGINE, ExpandMetadata
 from metricflow_sql.compiler.rules.expand_per import expand_per
 from metricflow_sql.compiler.rules.expand_structs import expand_structs
 from metricflow_sql.compiler.rules.isolate_fragments import isolate_fragments
+from metricflow_sql.compiler.rules.nest_dependent_projections import nest_dependent_projections
 from metricflow_sql.compiler.rules.nest_grouped_subqueries import nest_grouped_subqueries
 from metricflow_sql.compiler.rules.nest_joined_sources import nest_joined_sources
 from metricflow_sql.compiler.rules.nest_windows import nest_windows
@@ -125,6 +126,7 @@ PLANNER_RULES: Sequence[OptimizerFn] = (
     expand_fills,
     nest_grouped_subqueries,
     nest_windows,
+    nest_dependent_projections,
 )
 
 
@@ -337,6 +339,7 @@ class Compiler:
                 time_zone,
                 guard,
                 warehouse,
+                output_dialect,
             )
             if guard is not None:
                 guard.check_plan(planned, cluster)
@@ -394,6 +397,7 @@ class Compiler:
         time_zone: str | None,
         guard: Guard | None,
         warehouse: WarehouseDefaults | None,
+        output_dialect: DialectType,
     ) -> exp.Expr:
         allows = (
             None if guard is None else functools.partial(self._allows, cluster=cluster, guard=guard)
@@ -405,6 +409,7 @@ class Compiler:
             "guard": guard,
             "warehouse": warehouse,
             "dialect": dialect,
+            "output_dialect": output_dialect,
             "catalog": catalog,
             "db": db,
             "time_zone": time_zone,
