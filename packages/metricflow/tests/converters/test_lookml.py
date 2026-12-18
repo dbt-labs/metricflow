@@ -3032,11 +3032,14 @@ _INNER = (
     "type: left_outer\n    sql_on: ${revenue.account_id}",
     "type: inner\n    sql_on: ${revenue.account_id}",
 )
+_ACCOUNT_REGION = ("revenue.view.lkml", "  dimension: tier {", "  dimension: account_region { sql: ${accounts.region} ;; }\n  dimension: tier {")  # fmt: skip
+_LIQUID_REGION = ("revenue.view.lkml", "  dimension: tier {", "  dimension: account_region { sql: {% if revenue.is_cbp._is_selected %} ${accounts.region} {% else %} 'EU' {% endif %} ;; }\n  dimension: tier {")  # fmt: skip
 _RAW = ("account_facts.view.lkml", "dimension_group: onboarded {", "dimension: onboarded_raw { type: date }\n  dimension_group: onboarded {")  # fmt: skip
 _ONBOARDED = {"account_facts.onboarded_date": "2025/02/01 to 2025/04/01"}
 _WEEKS = ("account_facts.view.lkml", "timeframes: [date]", "timeframes: [date, week]")
 _SHADOWED = ("account_facts.view.lkml", "dimension_group: onboarded {", "dimension: onboarded_date { type: date sql: ${TABLE}.other_at ;; }\n  dimension_group: onboarded {")  # fmt: skip
 _ONLY_WEEKS = ("account_facts.view.lkml", "timeframes: [date]", "timeframes: [week]")
+_MONTHLY = ("account_facts.view.lkml", "timeframes: [date]", "timeframes: [date, month, year]")
 _MIDNIGHT = (
     "DATE(CAST(DATE(accounts.account_facts.onboarded_raw) AS TIMESTAMP WITH TIME ZONE), '{zone}')"
 )
@@ -3069,7 +3072,10 @@ _CUSTOM_CASES = [
     ({"filters": _ONBOARDED}, {}, _LA, "DATE(accounts.account_facts.onboarded_raw) >= CAST('2025-02-01' AS DATE) AND DATE(accounts.account_facts.onboarded_raw) < CAST('2025-04-01' AS DATE)"),
     ({"filter_expression": 'substring(${revenue.tier},0,1) = "P" #Pro\nOR substring(${revenue.tier},1,1) = "E"'}, {}, None, "SUBSTR(revenue.tier, 1, 1) = 'P' OR SUBSTR(revenue.tier, 1, 1) = 'E'"),
     ({"filter_expression": _MONTHS}, {}, None, "EXTRACT(MONTH FROM DATE(revenue.month_raw)) = 4 OR DATE_TRUNC('MONTH', DATE(revenue.month_raw)) = DATE_TRUNC('MONTH', CURRENT_DATE('UTC'))"),
-    ({"filters": _ONBOARDED}, {}, None, "accounts.account_facts.onboarded_raw >= CAST('2025-02-01 08:00:00' AS TIMESTAMP) AND accounts.account_facts.onboarded_raw < CAST('2025-04-01 07:00:00' AS TIMESTAMP)"),
+    ({"filters": _ONBOARDED}, {}, None, "accounts.account_facts.onboarded_raw >= CAST('2025-02-01 00:00:00' AS TIMESTAMP) AND accounts.account_facts.onboarded_raw < CAST('2025-04-01 00:00:00' AS TIMESTAMP)"),
+    ({"filters": {"account_facts.onboarded_month": "2025/02/01 to 2025/04/01"}}, {}, _MONTHLY, "accounts.account_facts.onboarded_raw >= CAST('2025-02-01 00:00:00' AS TIMESTAMP) AND accounts.account_facts.onboarded_raw < CAST('2025-04-01 00:00:00' AS TIMESTAMP)"),
+    ({"filters": {"account_facts.onboarded_year": "2025/02/01 to 2025/04/01"}}, {}, _MONTHLY, "accounts.account_facts.onboarded_raw >= CAST('2025-02-01 00:00:00' AS TIMESTAMP) AND accounts.account_facts.onboarded_raw < CAST('2025-04-01 00:00:00' AS TIMESTAMP)"),
+    ({"filters": {"account_facts.onboarded_month": "2025/02/01 to 2025/04/01"}}, {}, [_LA, _MONTHLY], "custom measure filter on a time it can't read"),
     ({"filters": _ONBOARDED}, {"query_timezone": "user_timezone"}, None, _ZONE),
     ({"filters": _ONBOARDED}, {"query_timezone": "UTC"}, _LA, _ZONE),
     ({"filters": _ONBOARDED}, {}, _RAW, "custom measure filter on a time named like another field"),
@@ -3088,7 +3094,7 @@ _CUSTOM_CASES = [
     ({"filters": {"revenue.month_month": "this month"}}, {"query_timezone": "user_timezone"}, None, "custom measure filter on a date it can't translate"),
     ({"filters": {"revenue.month_month": "this week"}}, {}, _SUNDAY, "custom measure filter on a date it can't translate"),
     ({"filters": {"account_facts.onboarded_date": "null,after 2025/02/01"}}, {}, _LA, f"{_CONVERTED} IS NULL OR {_CONVERTED} >= CAST('2025-02-01' AS DATE)"),
-    ({"filters": {"account_facts.onboarded_date": "before 2025/04/01"}}, {}, None, "accounts.account_facts.onboarded_raw < CAST('2025-04-01 07:00:00' AS TIMESTAMP)"),
+    ({"filters": {"account_facts.onboarded_date": "before 2025/04/01"}}, {}, None, "accounts.account_facts.onboarded_raw < CAST('2025-04-01 00:00:00' AS TIMESTAMP)"),
     ({"filters": {"revenue.tier": "Pro,NULL"}}, {}, None, "UPPER(revenue.tier) = UPPER('Pro') OR revenue.tier IS NULL"),
     ({"filter_expression": 'NOT ${revenue.is_cbp} AND (${revenue.tier} = "Pro" OR ${revenue.tier} != "Free")'}, {}, None, "NOT revenue.is_cbp AND (UPPER(revenue.tier) = UPPER('Pro') OR UPPER(revenue.tier) <> UPPER('Free'))"),
     ({"filter_expression": 'contains(${revenue.tier}, "pro") OR contains(coalesce(${revenue.tier}, ""), "x")'}, {}, None, "UPPER(revenue.tier) LIKE UPPER('%pro%') OR COALESCE(revenue.tier, '') LIKE '%x%'"),
@@ -3099,6 +3105,7 @@ _CUSTOM_CASES = [
     ({"filter_expression": 'contains(${revenue.tier}, "5%")'}, {}, None, _ITS),
     ({"filter_expression": '${revenue.tier} > "Pro"'}, {}, None, _ITS),
     ({"filter_expression": "${revenue.is_cbp} AND"}, {}, None, _ITS),
+    ({"filter_expression": "NOT is_null(${revenue.tier})"}, {}, None, "NOT revenue.tier IS NULL"),
     ({"filters": {"revenue.tier": "-Pro,-NULL"}}, {}, None, "custom measure filter on a string it can't translate"),
     ({"filters": {"revenue.tier": '-"NULL"'}}, {}, _SENSITIVE, "NOT revenue.tier = 'NULL' OR revenue.tier IS NULL"),
     ({"filters": {"revenue.tier": "-null value"}}, {}, _SENSITIVE, "NOT revenue.tier = 'null value' OR revenue.tier IS NULL"),
@@ -3106,7 +3113,7 @@ _CUSTOM_CASES = [
     ({"based_on": _NUMBER}, {}, [_REQUIRES_SKIPPED, _UNSTRUNG], _UNREQUIRED),
     ({"based_on": _NUMBER}, {}, [_REQUIRES_TIMEFRAME, _UNSTRUNG], _UNREQUIRED),
     ({"based_on": _NUMBER, "type": "average"}, {}, None, "custom measure on a number reading a measure that filters a string"),
-    ({"filters": {"account_facts.onboarded_date": "before 0001/01/01"}}, {"query_timezone": "Asia/Tokyo"}, None, "custom measure filter on a date it can't translate"),
+    ({"filters": {"account_facts.onboarded_date": "before 0001/01/01"}}, {"query_timezone": "Asia/Tokyo"}, None, "accounts.account_facts.onboarded_raw < CAST('0001-01-01 00:00:00' AS TIMESTAMP)"),
     ({"filters": {"account_facts.onboarded_date": "before 2025/02/30"}}, {}, _LA, "custom measure filter on a date it can't translate"),
     ({"filter_expression": '${revenue.tier} = "a;;b"'}, {}, None, _UNHELD),
     ({"filter_expression": "not ${revenue.is_cbp}"}, {}, None, _ITS),
@@ -3134,7 +3141,11 @@ _CUSTOM_CASES = [
     ({}, {}, _LISTED, "custom measure on a view whose fields the explore lists"),
     ({"measure": "tier"}, {}, None, _NAMED),
     ({"measure": "month_month"}, {}, None, _NAMED),
-    ({"filters": {"accounts.region": "EU"}}, {}, _INNER, "custom measure filter on a join that drops rows"),
+    ({"filters": {"accounts.region": "EU"}}, {}, _INNER, "(UPPER(accounts.region) = UPPER('EU')) AND (${accounts.account_id} IS NOT NULL)"),
+    ({"filter_expression": "${revenue.is_cbp} # ${accounts.region}"}, {}, _INNER, "revenue.is_cbp"),
+    ({"filter_expression": "is_null(${revenue.account_region})"}, {}, [_INNER, _ACCOUNT_REGION], "(revenue.account_region IS NULL) AND (${accounts.account_id} IS NOT NULL)"),
+    ({"filters": {"accounts.region": None, "revenue.tier": "Pro"}}, {}, _INNER, "UPPER(revenue.tier) = UPPER('Pro')"),
+    ({"filters": {"accounts.region": "", "revenue.tier": "Pro"}}, {}, _INNER, "UPPER(revenue.tier) = UPPER('Pro')"),
     ({"based_on": "revenue.free_customers", "type": "count_distinct"}, {}, _SENSITIVE, "custom measure on a measure filtered case sensitively"),
     ({"measure": "legacy_month"}, {}, ("revenue.view.lkml", "dimension_group: month {", "dimension_group: month { alias: [legacy]"), _NAMED),
 ]  # fmt: skip
@@ -3171,42 +3182,292 @@ def test_custom_measure_converts_only_where_looker_filters_as_its_metric_does(
     assert [e.get("fields") for e in explores] == [None, ["ALL_FIELDS*", "-revenue.x"]]
 
 
-_EU = {"based_on": "revenue.annual_revenue", "measure": "x", "type": "sum", "filters": {"accounts.region": "EU"}}  # fmt: skip
+_EU = {"filters": {"accounts.region": "EU"}}
+_WHERE = ("shop.model.lkml", "relationship: many_to_one\n    fields:", "relationship: many_to_one\n    sql_where: ${accounts.region} != 'OLD' ;;\n    fields:")  # fmt: skip
+_UNEQUATED = (*_INNER[:2], f"{_INNER[2]} + 0")
+_LIQUID_WHERE = (*_WHERE[:2], _WHERE[2].replace("${accounts.region} != 'OLD'", "{% if revenue.is_cbp._is_selected %} ${accounts.region} != 'OLD' {% else %} ${revenue.is_cbp} {% endif %}"))  # fmt: skip
+_FULL_OUTER = (*_INNER[:2], _INNER[2].replace("inner", "full_outer"))
+_OWN_WHERE = (*_WHERE[:2], _WHERE[2].replace("${accounts.region} != 'OLD'", "${revenue.is_cbp}"))
+_REQUIRES_HISTORY = ("shop.model.lkml", "fields: [accounts.core_fields*, accounts.account_count]", "fields: [accounts.core_fields*, accounts.account_count]\n    required_joins: [region_history]")  # fmt: skip
+_INNER_HISTORY = ("shop.model.lkml", "type: left_outer\n    sql_on: ${revenue.account_id} = ${region_history", "type: inner\n    sql_on: ${revenue.account_id} = ${region_history")  # fmt: skip
+_HISTORY_ON_REGION = ("shop.model.lkml", "and ${revenue.calendar_month} <= ${region_history.aligned_date} ;;", "and ${revenue.account_region} = ${region_history.history_region} ;;")  # fmt: skip
+_HISTORY_WHERE = ("shop.model.lkml", "and ${revenue.calendar_month} <= ${region_history.aligned_date} ;;", "and ${revenue.calendar_month} <= ${region_history.aligned_date} ;;\n    sql_where: ${revenue.is_cbp} ;;")  # fmt: skip
 
 
-# Looker joins the view its filter reads only for a query that uses it, and the inner join then
-# drops the query's other rows too, unless the query's own fields or filters join that view.
+# Looker joins the view a custom measure's filter reads whenever a query uses it, and the join's
+# `sql_where`, or an inner join, then drops the query's other rows too. The converted measure's
+# filter reads the same `sql_where`, so Looker joins the converted view in the same queries.
 @pytest.mark.parametrize(
-    ("tile", "converts"),
+    ("patches", "where"),
     [
-        ({"fields": ["revenue.annual_revenue"]}, True),
-        ({"fields": ["x", "accounts.region"]}, True),
-        ({"fields": ["x"], "filters": {"accounts.region": "EU"}}, True),
-        ({"fields": ["x"], "filters": {"accounts.region": ""}}, False),
-        ({"fields": ["x"]}, False),
-        ({"fields": ["revenue.annual_revenue"], "filters": {"x": ">0"}}, False),
-        ({"fields": ["revenue.annual_revenue"], "filter_expression": "${x} > 0"}, False),
-        (
-            {
-                "fields": ["revenue.annual_revenue", "t"],
-                "dynamic_fields": [_EU, {"table_calculation": "t", "expression": "${x} * 2"}],
-            },
-            False,
-        ),
+        ([_INNER], "${accounts.account_id} IS NOT NULL"),
+        ([_WHERE], "${accounts.region} != 'OLD'"),
+        ([_INNER, _WHERE], "(${accounts.region} != 'OLD') AND ${accounts.account_id} IS NOT NULL"),
     ],
 )
-def test_custom_measure_through_an_inner_join_converts_where_its_query_joins_it_anyway(
-    tmp_path: Path, tile: dict[str, Any], converts: bool
+def test_custom_measure_through_a_join_that_drops_rows_reads_its_sql_where(
+    tmp_path: Path, patches: list[tuple[str, str, str]], where: str
 ) -> None:
-    tile = {"dynamic_fields": [_EU], **tile}
-    conversion, converted = _custom_conversion(tmp_path, tile, _INNER)
+    conversion, tile = _custom_conversion(tmp_path, {"dynamic_fields": [_EU]}, *patches)
     (revenue,) = lkml.load(conversion.lookml["revenue.view.lkml"])["views"]
-    names = [measure["name"] for measure in revenue["measures"]]
+    (measure,) = [m for m in revenue["measures"] if m["name"] == "x"]
+    condition = "UPPER(accounts.region) = UPPER('EU')"
+    assert (
+        measure["sql"] == f"AGG(revenue.annual_revenue) FILTER(WHERE ({condition}) AND ({where}))"
+    )
+    (explore, _) = lkml.load(conversion.lookml["sandbox.model.lkml"])["explores"]
+    (join,) = [join for join in explore["joins"] if join["name"] == "accounts"]
+    assert join["sql_where"] == where
+    assert tile["fields"] == ["revenue.x"]
+
+
+# Its own view's join, `sql_where` included, joins for it as it does for any of the view's fields,
+# with the joins it requires.
+@pytest.mark.parametrize(
+    "patches",
+    [[], [_OWN_WHERE], [_REQUIRES_HISTORY, _HISTORY_WHERE]],
+    ids=["listed", "sql_where", "required_join"],
+)
+def test_custom_measure_on_a_join_listing_its_fields_joins_the_list(
+    tmp_path: Path, patches: list[tuple[str, str, str]]
+) -> None:
+    custom = {"based_on": "accounts.account_count", "type": "count", **_EU}
+    conversion, tile = _custom_conversion(tmp_path, {"dynamic_fields": [custom]}, *patches)
+    (accounts,) = lkml.load(conversion.lookml["accounts.view.lkml"])["views"]
+    sql = "AGG(accounts.account_count) FILTER(WHERE UPPER(accounts.region) = UPPER('EU'))"
+    assert {"name": "x", "type": "number", "sql": sql} in accounts["measures"]
+    (explore, other) = lkml.load(conversion.lookml["sandbox.model.lkml"])["explores"]
+    (join,) = [join for join in explore["joins"] if join["name"] == "accounts"]
+    assert join["fields"] == ["accounts.core_fields*", "accounts.account_count", "x"]
+    assert other["fields"] == ["ALL_FIELDS*", "-accounts.x"]
+    assert tile["fields"] == ["accounts.x"]
+
+
+# An inner join whose dropped rows no `sql_where` keeps, or a `sql_where` that reads only other
+# views, which wouldn't make Looker join the converted view.
+@pytest.mark.parametrize(
+    ("custom", "patches"),
+    [
+        (_EU, [_UNEQUATED]),
+        (_EU, [_UNEQUATED, _WHERE]),
+        (_EU, [_OWN_WHERE]),
+        (_EU, [_LIQUID_WHERE]),
+        ({"filter_expression": "is_null(${revenue.account_region})"}, [_INNER, _LIQUID_REGION]),
+        ({"based_on": "accounts.account_count", "type": "count"}, [_UNEQUATED]),
+        ({"based_on": "accounts.account_count", "type": "count", **_EU}, [_FULL_OUTER]),
+    ],
+)
+def test_custom_measure_through_a_join_it_cant_mirror_stays_on_its_tile(
+    tmp_path: Path, custom: dict[str, Any], patches: list[tuple[str, str, str]]
+) -> None:
+    conversion, tile = _custom_conversion(tmp_path, {"dynamic_fields": [custom]}, *patches)
     reason = "custom measure filter on a join that drops rows"
-    assert ("x" in names, reason in conversion.skipped) == (converts, not converts)
-    if converts:
-        expected = [f"revenue.{f}" if f == "x" else f for f in tile["fields"]]
-        assert converted["fields"] == expected
+    if _FULL_OUTER in patches:
+        reason = "custom measure through a full outer join"
+    assert conversion.skipped[reason] == ["shop.dashboard.lookml: x"]
+    assert "dynamic_fields" in tile
+
+
+# Looker joins a join's `required_joins` with it, so an inner one drops rows too.
+def test_custom_measure_reads_the_sql_where_of_the_joins_its_join_requires(
+    tmp_path: Path,
+) -> None:
+    patches = (_REQUIRES_HISTORY, _INNER_HISTORY)
+    conversion, _ = _custom_conversion(tmp_path, {"dynamic_fields": [_EU]}, *patches)
+    (revenue,) = lkml.load(conversion.lookml["revenue.view.lkml"])["views"]
+    (measure,) = [m for m in revenue["measures"] if m["name"] == "x"]
+    (explore, _) = lkml.load(conversion.lookml["sandbox.model.lkml"])["explores"]
+    (join,) = [join for join in explore["joins"] if join["name"] == "region_history"]
+    assert measure["sql"].endswith(f" AND ({join['sql_where']}))")
+
+
+# Looker joins the views another join's `sql_on` reads, through its dimensions too.
+def test_custom_measure_reads_the_sql_where_of_the_joins_a_join_reads(tmp_path: Path) -> None:
+    custom = {"filters": {"region_history.history_region": "EU"}}
+    patches = (_INNER, _ACCOUNT_REGION, _HISTORY_ON_REGION)
+    conversion, tile = _custom_conversion(tmp_path, {"dynamic_fields": [custom]}, *patches)
+    (revenue,) = lkml.load(conversion.lookml["revenue.view.lkml"])["views"]
+    (measure,) = [m for m in revenue["measures"] if m["name"] == "x"]
+    assert " AND (${accounts.account_id} IS NOT NULL)" in measure["sql"]
+    assert tile["fields"] == ["revenue.x"]
+
+
+_INNER_FACTS = ("shop.model.lkml", "join: account_facts {\n    sql_on:", "join: account_facts {\n    type: inner\n    sql_on:")  # fmt: skip
+_FACTS_TIER = ("accounts.view.lkml", "  dimension: region {", "  dimension: facts_tier { sql: ${account_facts.tier} ;; }\n  dimension: region {")  # fmt: skip
+_FACTS_WHERE = ("shop.model.lkml", "relationship: many_to_one\n    fields:", "relationship: many_to_one\n    sql_where: ${accounts.facts_tier} != 'x' ;;\n    fields:")  # fmt: skip
+_LIQUID_FACTS_WHERE = (*_FACTS_WHERE[:2], _FACTS_WHERE[2].replace("${accounts.facts_tier} != 'x'", "{% if revenue.is_cbp._is_selected %} ${accounts.facts_tier} != 'x' {% else %} ${accounts.region} != 'x' {% endif %}"))  # fmt: skip
+
+
+# Looker joins the views a join's `sql_where` reads with it.
+def test_custom_measure_reads_the_sql_where_of_the_joins_a_sql_where_reads(
+    tmp_path: Path,
+) -> None:
+    patches = (_INNER_FACTS, _FACTS_TIER, _FACTS_WHERE)
+    conversion, tile = _custom_conversion(tmp_path, {"dynamic_fields": [_EU]}, *patches)
+    (revenue,) = lkml.load(conversion.lookml["revenue.view.lkml"])["views"]
+    (measure,) = [m for m in revenue["measures"] if m["name"] == "x"]
+    assert " AND (${accounts.facts_tier} != 'x')" in measure["sql"]
+    assert " AND (${account_facts.composite_id} IS NOT NULL)" in measure["sql"]
+    assert tile["fields"] == ["revenue.x"]
+
+
+# Liquid may leave a view a join's `sql_where` reads unread, and its join with it.
+def test_custom_measure_through_a_sql_where_reading_a_join_in_liquid_stays_on_its_tile(
+    tmp_path: Path,
+) -> None:
+    custom = {"based_on": "accounts.account_count", "type": "count", **_EU}
+    patches = (_INNER_FACTS, _FACTS_TIER, _LIQUID_FACTS_WHERE)
+    conversion, tile = _custom_conversion(tmp_path, {"dynamic_fields": [custom]}, *patches)
+    reason = "custom measure filter on a join that drops rows"
+    assert conversion.skipped[reason] == ["shop.dashboard.lookml: x"]
+    assert "dynamic_fields" in tile
+
+
+# Only an equality the `sql_on` ANDs, of the fields it reads, not of the SQL's own columns,
+# proves a field of an unmatched row NULL.
+@pytest.mark.parametrize(
+    "on",
+    [
+        "LOWER(${revenue.account_id}) = LOWER(${accounts.account_id}) AND NOT (TRUE AND ${revenue.account_id} = ${accounts.composite_id} AND FALSE)",
+        "COALESCE(${accounts.composite_id}, ${accounts.account_id}) = ${revenue.account_id} AND __ref0 = ${revenue.account_id}",
+    ],
+    ids=["nested_equality", "placeholder_collision"],
+)  # fmt: skip
+def test_custom_measure_through_an_inner_join_equating_no_field_stays_on_its_tile(
+    tmp_path: Path, on: str
+) -> None:
+    patch = ("shop.model.lkml", "sql_on: ${revenue.account_id} = ${accounts.account_id} ;;", f"sql_on: {on} ;;")  # fmt: skip
+    conversion, tile = _custom_conversion(tmp_path, {"dynamic_fields": [_EU]}, _INNER, patch)
+    reason = "custom measure filter on a join that drops rows"
+    assert conversion.skipped[reason] == ["shop.dashboard.lookml: x"]
+    assert "dynamic_fields" in tile
+
+
+# A join the converted explore skips can't join for it, whether its view or its filter's
+# requires it.
+@pytest.mark.parametrize(
+    "custom", [{"based_on": "accounts.account_count", "type": "count", **_EU}, _EU]
+)
+def test_custom_measure_requiring_a_skipped_join_stays_on_its_tile(
+    tmp_path: Path, custom: dict[str, Any]
+) -> None:
+    many = ("shop.model.lkml", "and ${revenue.calendar_month} <= ${region_history.aligned_date} ;;", "and ${revenue.calendar_month} <= ${region_history.aligned_date} ;;\n    relationship: one_to_many")  # fmt: skip
+    patches = (_REQUIRES_HISTORY, many)
+    conversion, tile = _custom_conversion(tmp_path, {"dynamic_fields": [custom]}, *patches)
+    reason = "custom measure through a join the explore skips"
+    assert conversion.skipped[reason] == ["shop.dashboard.lookml: x"]
+    assert "dynamic_fields" in tile
+
+
+_SIBLING_MODEL = """
+    include: "*.view"
+    explore: timeline {
+      view_name: accounts
+      join: accounts_timeline {
+        type: inner
+        sql_on: ${accounts_timeline.account_id} = ${accounts.id} ;;
+        relationship: one_to_many
+      }
+      join: loyalty_accounts {
+        sql_on: ${accounts.id} = ${loyalty_accounts.account_id} ;;
+        relationship: one_to_many
+      }
+      join: connections_timeline {
+        sql_on: ${accounts_timeline.day} = ${connections_timeline.day}
+          AND ${loyalty_accounts.id} = ${connections_timeline.loyalty_account_id} ;;
+        relationship: one_to_many
+      }
+      join: loyalty_events {
+        sql_on: ${loyalty_accounts.id} = ${loyalty_events.loyalty_account_id} ;;
+        relationship: one_to_many
+      }
+    }
+"""
+_LOYALTY_EVENTS = """
+    view: loyalty_events {
+      sql_table_name: t.loyalty_events ;;
+      dimension: id { primary_key: yes sql: ${TABLE}.id ;; }
+      dimension: loyalty_account_id { sql: ${TABLE}.loyalty_account_id ;; }
+      dimension: is_up { type: yesno sql: ${TABLE}.is_up ;; }
+    }
+"""
+
+
+# The converter moves the loyalty accounts under the timeline for the connections, which read
+# both. Looker joins them, and a join reading only them, from the accounts, so a query on Cora,
+# with a pro loyalty account and no timeline, counts her where the converted path doesn't. A
+# connection's row has her timeline, unless its join can match without it, which no relationship
+# holds.
+_SIBLING = "custom measure on a view read through a sibling"
+
+
+@pytest.mark.parametrize(
+    ("filters", "patches", "reason"),
+    [
+        ({"connections_timeline.is_up": "yes"}, [], None),
+        (
+            {"connections_timeline.is_up": "yes"},
+            [("${loyalty_accounts.id} = ${connections_timeline.loyalty_account_id}", "${loyalty_accounts.id} = ${connections_timeline.loyalty_account_id} AND ${loyalty_accounts.plan} != 'OR'")],
+            None,
+        ),
+        (
+            {"connections_timeline.is_up": "yes"},
+            [("\n          AND", "\n          # OR is unnecessary\n          AND")],
+            None,
+        ),
+        ({"loyalty_accounts.plan": "pro"}, [], _SIBLING),
+        ({"loyalty_events.is_up": "yes"}, [], _SIBLING),
+        (
+            {"loyalty_events.is_up": "yes"},
+            [
+                ("${loyalty_accounts.id} = ${loyalty_events", "${accounts.id} = ${loyalty_events"),
+                ("loyalty_events.loyalty_account_id} ;;", "loyalty_events.loyalty_account_id} ;;\n        sql_where: ${loyalty_events.is_up} AND ${loyalty_accounts.plan} = 'pro' ;;"),
+            ],
+            _SIBLING,
+        ),
+        (
+            {"loyalty_events.is_up": "yes"},
+            [
+                ("${loyalty_accounts.id} = ${loyalty_events", "${accounts.id} = ${loyalty_events"),
+                ("loyalty_events.loyalty_account_id} ;;", "loyalty_events.loyalty_account_id} ;;\n        required_joins: [loyalty_accounts]"),
+            ],
+            _SIBLING,
+        ),
+        (
+            {"connections_timeline.is_up": "yes"},
+            [("\n          AND", " OR")],
+            "custom measure on a field it can't read",
+        ),
+    ],
+    ids=["through_its_join", "quoted_or", "commented_or", "moved", "joined_off_moved", "where_reads_moved", "requires_moved", "or_join"],
+)  # fmt: skip
+def test_custom_measure_on_a_view_read_through_a_sibling_stays_on_its_tile(
+    tmp_path: Path,
+    filters: dict[str, str],
+    patches: list[tuple[str, str]],
+    reason: str | None,
+) -> None:
+    model = _SIBLING_MODEL
+    for patch in patches:
+        assert patch[0] in model
+        model = model.replace(*patch)
+    (tmp_path / "product.view.lkml").write_text(_SIBLING_VIEWS + _LOYALTY_EVENTS)
+    (tmp_path / "product.model.lkml").write_text(model)
+    custom = {"measure": "x", "based_on": "accounts.count", "type": "count", "filters": filters}
+    tile = {"model": "product", "explore": "timeline", "fields": ["accounts.count", "x"]}
+    dashboard = tmp_path / "product.dashboard.lookml"
+    dashboard.write_text(yaml.safe_dump([{"elements": [{**tile, "dynamic_fields": [custom]}]}]))
+    conversion = convert(
+        tmp_path / "product.model.lkml",
+        ["timeline"],
+        user_attributes={},
+        connection="metricflow",
+        dashboards=(dashboard,),
+    )
+    skipped = [
+        r for r, entries in conversion.skipped.items() if "product.dashboard.lookml: x" in entries
+    ]
+    assert skipped == ([reason] if reason else [])
 
 
 def test_converted_custom_measure_renames_its_pivoted_series_and_expressions(
