@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import NoReturn, cast
+from uuid import UUID
 
 from sqlglot import Expr, exp
 from sqlglot.dialects.dialect import DialectType
@@ -111,6 +112,16 @@ _PER_GRAIN = "per_grain"
 # On an aggregate that reads its group's rows as the query joins them, not a source's rows each
 # counted once, e.g. the MAX reading a constellation's metric, which each of them has.
 _JOINED_ROWS = "joined_rows"
+
+# An arg of a COALESCE(side, 0) a constellation's metric writes for a side of `+` or `-`, or a
+# division's numerator, which
+# stays only if the side's aggregate is a SUM or COUNT, see sums_to_zero, as only this rule
+# resolves it. An arg rather than meta, so it's part of the COALESCE's equality, and a query's own
+# COALESCE that is otherwise the same is never taken for it, e.g. when equal leaves are merged.
+# True on one inside a branch's projection, e.g. a PER pushed down to the branch. For a leaf the
+# branches' join reads, its own mark, which the branch's projection computing it carries as meta.
+# For a sum of leaves collapsed over the join, the marks of the leaves it reads.
+FILL_MISSING = "fill_missing"
 
 # Functions whose value differs each time they're evaluated, e.g. RANDOM() and UUID().
 _VOLATILE = (exp.Rand, exp.Randn, exp.Uuid)
@@ -387,6 +398,10 @@ class ExpandDatasetsRule:
         guard: Guard | None = None,
         warehouse: WarehouseDefaults | None = None,
     ) -> Expr:
+        # The FILL_MISSING marks of the query's leaves that are a SUM or COUNT, and of those
+        # computing a window over aggregates.
+        sums: set[UUID] = set()
+        windowed: set[UUID] = set()
         for scope, select, table in table_scopes(expression):
             if not cluster.get_dataset(table):
                 continue
@@ -397,14 +412,15 @@ class ExpandDatasetsRule:
             if guard is not None:
                 guard.check_scope(select, set(ctx.datasets_by_alias))
 
-            query = self._expand_sets(select, ctx, context)
+            query = self._expand_sets(select, ctx, context, sums, windowed)
 
             scope.expression.replace(query)
 
             if not scope.parent:
-                return query
+                expression = query
+                break
 
-        return expression
+        return _fill_missing(expression, sums, windowed)
 
     def _root_context(
         self,
@@ -458,6 +474,8 @@ class ExpandDatasetsRule:
         select: exp.Select,
         ctx: ExpandContext,
         context: Callable[[exp.Select], ExpandContext],
+        sums: set[UUID],
+        windowed: set[UUID],
     ) -> exp.Query:
         """
         Expands select, whose context is ctx. When its grouping sets group two of its groupings by
@@ -469,7 +487,7 @@ class ExpandDatasetsRule:
         group = select.args.get("group")
         sets = normalize_group(group) if group is not None else []
         if len(sets) < 2:
-            return self._expand_scope(select, ctx)
+            return self._expand_scope(select, ctx, sums, windowed)
         sets = [
             tuple(_projection_at(select, grouping) for grouping in grouping_set)
             for grouping_set in sets
@@ -487,7 +505,7 @@ class ExpandDatasetsRule:
             for grouping in expanded
             if grouping not in grouping_set
         ):
-            return self._expand_scope(select, ctx)
+            return self._expand_scope(select, ctx, sums, windowed)
         # Each select's would see its own rows, not the query's.
         if select.args.get("order") is not None or any(
             find_in_scope(projection, exp.Window) for projection in select.expressions
@@ -511,7 +529,7 @@ class ExpandDatasetsRule:
             if part.args.get("from_"):
                 own = context(part)
                 own.warned_joins = warned
-                parts.append(self._expand_scope(part, own))
+                parts.append(self._expand_scope(part, own, sums, windowed))
                 warned = True
             else:
                 parts.append(part)
@@ -644,7 +662,9 @@ class ExpandDatasetsRule:
         self._with_windows(private, filtered, filtering=alias)
         return filtered.subquery(alias, copy=False)
 
-    def _expand_scope(self, select: exp.Select, ctx: ExpandContext) -> exp.Query:
+    def _expand_scope(
+        self, select: exp.Select, ctx: ExpandContext, sums: set[UUID], windowed: set[UUID]
+    ) -> exp.Query:
         joined_sources = [join.this for join in select.args.get("joins") or []]
         for source in [*joined_sources, *(select.args.get("laterals") or [])]:
             if isinstance(source, exp.Lateral):
@@ -668,6 +688,17 @@ class ExpandDatasetsRule:
         ]
         bodies: dict[exp.Expr, exp.Expr] = {}
         for original, projection in zip(select.expressions, projections, strict=True):
+            if (mark := original.meta.get(FILL_MISSING)) is not None:
+                if sums_to_zero(projection):
+                    sums.add(mark)
+                if _over_aggregates(projection):
+                    windowed.add(mark)
+            # A subquery decides its own marks, its leaves' in _fill_missing.
+            for fill in list(find_all_in_scope(projection, exp.Coalesce)):
+                if fill.args.get(FILL_MISSING) is True:
+                    fill.set(FILL_MISSING, None)
+                    if not sums_to_zero(fill.this):
+                        fill.replace(fill.this)
             bodies.setdefault(original.unalias(), projection.unalias())
         user_joins = cast(list[exp.Join], select.args.get("joins") or [])
         prior = {ctx.root_alias: (ctx.registry, ctx.dataset)}
@@ -3509,6 +3540,73 @@ class ExpandDatasetsRule:
             return node
 
         return on.transform(bind)
+
+
+def sums_to_zero(projection: exp.Expr) -> bool:
+    """
+    Whether the projection is a SUM or COUNT, filtered, cast or negated or not, which a metric's
+    arithmetic counts as 0 when its fact has no rows. One with a window over aggregates in it
+    isn't, e.g. `SUM(LAG(SUM(x)) OVER (...) PER (k))`, as the LAG is NULL for the first group. A
+    row-level window is, e.g. `SUM(LAG(x) OVER (...))`. Nor is one known to be of a type that
+    can't be 0, e.g. a SUM of INTERVALs.
+    """
+    aggregate = fill_operand(projection.unalias())
+    if isinstance(aggregate, exp.Filter):
+        aggregate = aggregate.this
+    return (
+        isinstance(aggregate, exp.Sum | exp.Count)
+        and not _over_aggregates(aggregate)
+        and (aggregate.type is None or aggregate.is_type(exp.DType.UNKNOWN, *_ZERO_TYPES))
+    )
+
+
+# The types a sum filled with 0 can have, and a cast of it can be to. A BIT or MONEY isn't one, as
+# DuckDB can't COALESCE a BIT with 0, nor PostgreSQL a MONEY, so it stays NULL in every dialect.
+_ZERO_TYPES = exp.DataType.NUMERIC_TYPES - {exp.DType.BIT, exp.DType.MONEY, exp.DType.SMALLMONEY}
+
+
+def fill_operand(expression: exp.Expr) -> exp.Expr:
+    """
+    The value a side of a metric's arithmetic reads through parentheses, numeric casts and a unary
+    minus, e.g. the SUM in `-CAST(SUM(x) AS DECIMAL(18, 2))`, which are 0 when it is. A cast that
+    gives NULL or a default when the value doesn't fit isn't, e.g. a TRY_CAST or Oracle's
+    `DEFAULT NULL ON CONVERSION ERROR`, nor a cast to another type, e.g. a DATE.
+    """
+    expression = expression.unnest()
+    while isinstance(expression, exp.Neg) or (
+        isinstance(expression, exp.Cast)
+        and not isinstance(expression, exp.TryCast)
+        and not expression.args.get("safe")
+        and not expression.args.get("default")
+        and expression.to.is_type(*_ZERO_TYPES)
+    ):
+        expression = cast(exp.Expr, expression.this).unnest()
+    return expression
+
+
+def _over_aggregates(expression: exp.Expr) -> bool:
+    """
+    Whether a window in the expression runs over aggregates, e.g. `LAG(SUM(x)) OVER (...)`. A
+    subquery's windows are its own, e.g. in `SUM(x) FILTER (WHERE EXISTS (SELECT ...))`.
+    """
+    return any(
+        projection_has_aggregate(window) for window in find_all_in_scope(expression, exp.Window)
+    )
+
+
+def _fill_missing(expression: Expr, sums: set[UUID], windowed: set[UUID]) -> Expr:
+    """
+    Drops each FILL_MISSING COALESCE of a leaf that isn't a SUM or COUNT, or of a sum of leaves
+    one of which computes a window over aggregates, and every mark.
+    """
+    for fill in list(expression.find_all(exp.Coalesce)):
+        mark = fill.args.get(FILL_MISSING)
+        fill.set(FILL_MISSING, None)
+        if (isinstance(mark, UUID) and mark not in sums) or (
+            isinstance(mark, tuple) and not windowed.isdisjoint(mark)
+        ):
+            fill.replace(fill.this)
+    return expression
 
 
 def _set_apart(

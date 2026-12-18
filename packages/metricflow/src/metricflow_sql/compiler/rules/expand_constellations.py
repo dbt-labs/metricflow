@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import logging
+from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import NoReturn
+from uuid import UUID, uuid4
 
 from sqlglot import exp
 from sqlglot.dialects.dialect import DialectType
@@ -19,8 +21,11 @@ from metricflow_sql.compiler.catalog.semantic import SemanticCatalog
 from metricflow_sql.compiler.guard import GOVERNED, GROUP_FILTERED, TRUSTED, Guard, trust
 from metricflow_sql.compiler.rules.constellation_permissions import trusted_condition
 from metricflow_sql.compiler.rules.expand_datasets import (
+    FILL_MISSING,
     ExpandDatasetsRule,
+    fill_operand,
     key_struct,
+    sums_to_zero,
     typed_as_field,
 )
 from metricflow_sql.compiler.rules.expand_per import expand_over
@@ -83,6 +88,18 @@ def _joined_column(node: exp.Expr, alias: str) -> str | None:
     if isinstance(node, exp.Column) and node.table == alias:
         return node.name
     return None
+
+
+def _mark_fill(node: exp.Expr, side: str) -> None:
+    """
+    Wraps a side of a metric's arithmetic in a COALESCE(side, 0) that _fill_missing decides. A sum
+    of sums isn't wrapped, as its own sides are.
+    """
+    operand = node.args[side]
+    if not isinstance(operand.unnest(), exp.Add | exp.Sub):
+        fill = exp.Coalesce(this=operand, expressions=[exp.Literal.number(0)])
+        fill.set(FILL_MISSING, True)
+        node.set(side, fill)
 
 
 def _replace(node: exp.Expr, replacement: exp.Expr) -> exp.Expr:
@@ -169,6 +186,9 @@ class ConstellationContext:
     # roles from.
     joins: list[exp.Join] = field(default_factory=list)
     ctes: frozenset[str] = frozenset()
+    # The leaves a metric's arithmetic fills with 0 if missing, by name, mapped to the mark
+    # ExpandDatasetsRule decides it by, see _fill_missing.
+    filled: defaultdict[str, UUID] = field(default_factory=lambda: defaultdict(uuid4))
 
 
 class ExpandConstellationsRule:
@@ -187,8 +207,9 @@ class ExpandConstellationsRule:
     2. A full outer join of the branches on those keys. Since every branch has one row per key,
        the join can't multiply anything, and being full it keeps keys that only some datasets
        have.
-    3. The metric arithmetic, on the joined rows. In a metric, `+` and `-` treat NULL as 0 and
-       a division by 0 gives NULL; arithmetic written in the query is left as written.
+    3. The metric arithmetic, on the joined rows. In a metric, `+`, `-` and a division's
+       numerator treat a missing SUM or COUNT as 0, and a division by 0 gives NULL; arithmetic
+       written in the query is left as written.
 
     HAVING, ORDER BY and LIMIT were already moved to an outer query by isolate_fragments, which
     also selects any metric they use, so e.g. an ORDER BY metric's dataset joins like any other.
@@ -362,6 +383,7 @@ class ExpandConstellationsRule:
             for projection in select.expressions
         ]
         collapse = self._pushdown_per(projections, ctx)
+        self._fill_missing(projections, ctx)
         ctx.order = self._order(select, ctx)
         if ctx.order and (collapse or ctx.stack):
             self._fail(ctx, "Unsupported query - WITH FILL on a constellation query with PER")
@@ -720,20 +742,20 @@ class ExpandConstellationsRule:
                     self._fail(
                         ctx, "Columns outside aggregates in metrics are not supported yet", node
                     )
-                # A leaf is NULL for keys its dataset has no rows for, so like dbt's `safe_add`,
-                # `a + b` becomes `COALESCE(a, 0) + COALESCE(b, 0)`. Nested sums aren't wrapped.
-                case exp.Add() | exp.Sub():
+                # A side of `+` or `-` may be filled with 0, see _fill_missing. Nested sums aren't,
+                # nor a subquery's, whose arithmetic is plain SQL.
+                case exp.Add() | exp.Sub() if node.find_ancestor(exp.Query) is None:
                     for side in ("this", "expression"):
-                        operand = node.args[side]
-                        if not isinstance(operand.unnest(), exp.Add | exp.Sub):
-                            node.set(
-                                side,
-                                exp.Coalesce(this=operand, expressions=[exp.Literal.number(0)]),
-                            )
+                        _mark_fill(node, side)
                 # Divisions use `a / NULLIF(b, 0)`, so a denominator of 0 gives NULL instead of an
                 # error or infinity, e.g. `store_return_rate` for an item class with store sales of 0.
+                # The numerator may be filled with 0 like a side of `+`, so a class with sales but
+                # no returns has a return rate of 0. The denominator isn't: without sales, there's
+                # no rate.
                 case exp.Div():
                     node.set("safe", True)
+                    if node.find_ancestor(exp.Query) is None:
+                        _mark_fill(node, "this")
             return node
 
         expanded = expr.transform(rewrite, copy=False)
@@ -1192,11 +1214,15 @@ class ExpandConstellationsRule:
         groupable = [name for name, expr in translated.items() if expr.find(exp.Column)]
 
         def leaves() -> list[exp.Expr]:
-            return [
-                exp.alias_(self._filtered(leaf, ctx), leaf.name)
-                for leaf in ctx.leaves.values()
-                if leaf.fact == fact and not ctx.stack
-            ]
+            projections = []
+            for leaf in ctx.leaves.values():
+                if leaf.fact != fact or ctx.stack:
+                    continue
+                projection = exp.alias_(self._filtered(leaf, ctx), leaf.name)
+                if (mark := ctx.filled.get(leaf.name)) is not None:
+                    projection.meta[FILL_MISSING] = mark
+                projections.append(projection)
+            return projections
 
         def query(
             projections: list[exp.Expr], group: exp.Group | None, order: exp.Order | None = None
@@ -1525,6 +1551,42 @@ class ExpandConstellationsRule:
         cast = exp.Cast(this=assigned, to=target.copy())
         cast.type = target
         return cast
+
+    @staticmethod
+    def _fill_missing(projections: list[exp.Expr], ctx: ConstellationContext) -> None:
+        """
+        Fills each side of a metric's `+` or `-`, and each numerator of its `/`, with 0 that is a
+        SUM or COUNT, like dbt's `safe_add`.
+
+        A leaf is NULL for keys its fact has no rows for, so `AGG(revenue) - AGG(refunds)` becomes
+        `COALESCE(revenue, 0) - COALESCE(refunds, 0)`, and a day without refunds gives its revenue.
+        Likewise `AGG(refunds) / AGG(revenue)` is 0 for a day without refunds. Only a SUM or COUNT
+        counts as 0 when missing, so a difference is NULL when a side is undefined, e.g.
+        `MAX(amount)` on a day without orders, and so is a ratio without its denominator. A leaf's aggregate is only known
+        once ExpandDatasetsRule resolves it, so the COALESCE gets a mark the leaf's branch carries
+        too, and that rule decides. A PER collapsed over the join is a SUM or COUNT or not here,
+        and that rule checks the leaves it reads for windows over aggregates. Runs once
+        _pushdown_per has made each PER it can its leaf.
+        """
+        names = {leaf.name for leaf in ctx.leaves.values()}
+        for projection in projections:
+            for fill in list(find_all_in_scope(projection, exp.Coalesce)):
+                if not fill.args.get(FILL_MISSING):
+                    continue
+                name = _joined_column(fill_operand(fill.this), ctx.alias)
+                if name in names:
+                    fill.set(FILL_MISSING, ctx.filled[name])
+                # Its windows read the leaves, which are aggregates. A leaf it reads may compute a
+                # window over aggregates itself, e.g. a LAG, which ExpandDatasetsRule resolves.
+                elif sums_to_zero(fill.this) and find_in_scope(fill.this, exp.Window) is None:
+                    read = {
+                        ctx.filled[name]: None
+                        for column in find_all_in_scope(fill.this, exp.Column)
+                        if (name := _joined_column(column, ctx.alias)) in names
+                    }
+                    fill.set(FILL_MISSING, tuple(read) or None)
+                else:
+                    fill.replace(fill.this)
 
     def _dataset(self, fact: exp.Table, ctx: ConstellationContext) -> exp.Table:
         """The dataset of the fact named `fact`, e.g. `events` for `visits`."""
