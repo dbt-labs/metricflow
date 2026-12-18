@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Collection, Mapping
 from functools import partial
 from threading import RLock
@@ -33,6 +34,8 @@ from metricflow_sql.registry.registry import (
 from metricflow_sql.utils.normalize import exact_identifier, resolve_name
 from metricflow_sql.utils.ordered_set import OrderedSet
 from metricflow_sql.utils.sql import UNKNOWN, path_names, ref_target, type_or_unknown
+
+logger = logging.getLogger(__name__)
 
 
 class TypeInferenceCycleError(SchemaError):
@@ -266,6 +269,19 @@ class TypeResolver:
         return candidates.pop().into_expr() if len(candidates) == 1 else UNKNOWN.copy()
 
     def _expression_type(
+        self, field: Calculation | Attribute | Metric | Assignment, table: exp.Table
+    ) -> exp.DataType:
+        try:
+            return self._annotated_expression_type(field, table)
+        except (SchemaError, OptimizeError):
+            # Cycles and invalid definitions are the callers' to report.
+            raise
+        except Exception:
+            # A sqlglot bug typing one expression must not fail the fields that read it, or a publish.
+            logger.warning("Could not infer the type of %s", field.id.text(), exc_info=True)
+            return UNKNOWN.copy()
+
+    def _annotated_expression_type(
         self, field: Calculation | Attribute | Metric | Assignment, table: exp.Table
     ) -> exp.DataType:
         dialect = str(field.expr.meta.get("dialect") or self.registry.dialect)

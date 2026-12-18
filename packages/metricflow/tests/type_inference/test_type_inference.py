@@ -81,6 +81,30 @@ def test_dependency_chain_is_lazy_and_cached(registry: InMemoryRegistry) -> None
     assert lookup(registry, "d") == exp.DataType.build("DOUBLE")
 
 
+def test_unexpected_error_leaves_only_that_field_unknown(
+    registry: InMemoryRegistry, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # e.g. a sqlglot annotator bug on one expression must not fail fields that read it, or a publish.
+    annotate = TypeResolver._annotated_expression_type  # noqa: SLF001
+
+    def crash_on_one_field(
+        resolver: TypeResolver, field: Calculation, table: exp.Table
+    ) -> exp.DataType:
+        if field.name == names.name("crashes"):
+            raise AttributeError("'NoneType' object has no attribute 'type'")
+        return annotate(resolver, field, table)
+
+    monkeypatch.setattr(TypeResolver, "_annotated_expression_type", crash_on_one_field)
+    registry.insert(calculation("crashes", "a + 1"))
+    registry.insert(calculation("reads_it", "crashes"))
+    registry.insert(calculation("independent", "a * 2"))
+
+    assert lookup(registry, "crashes").this is exp.DType.UNKNOWN
+    assert lookup(registry, "reads_it").this is exp.DType.UNKNOWN
+    assert lookup(registry, "independent") == exp.DataType.build("BIGINT")
+    assert "Could not infer the type of" in caplog.text
+
+
 def test_concurrent_reads_of_the_same_calculation(monkeypatch: pytest.MonkeyPatch) -> None:
     inferring = Event()
     contended = Event()
