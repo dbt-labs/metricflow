@@ -91,10 +91,12 @@ _NUMBER_FILTER = re.compile(r"(<>|<=|>=|<|>|=)?\s*(-?\d+(?:\.\d+)?)")
 # Looker's string filter syntax beyond one pattern: a list, e.g. `Pro,Enterprise`, an escape,
 # e.g. `50^%`, `EMPTY`, or a backtick, which the drill's filter expression quotes with.
 _STRING_SYNTAX = re.compile(r"[,^`]|\bEMPTY\b", re.IGNORECASE)
-# A custom measure's string filter of exact values: any of a list, e.g. `"Usage_Credits",Pro`,
-# each quoted or without wildcards, or all but one, e.g. `-Freemium`.
+# A custom measure's string filter: any of a list, e.g. `"Usage_Credits",Pro,%terraform%`, each
+# quoted, without wildcards, or a pattern with Looker's wildcards `%` and `_`, which are LIKE's; or
+# all but one exact value, e.g. `-Freemium`.
 _EXACT_VALUE = r'"[^"\\]*"|[^-",%_^`\\\s](?:[^",%_^`\\]*[^",%_^`\\\s])?'
-_EXACT_VALUES = re.compile(f"-?(?:{_EXACT_VALUE})|(?:{_EXACT_VALUE})(?:,(?:{_EXACT_VALUE}))+")
+_STRING_VALUE = r'"[^"\\]*"|[^-",^`\\\s](?:[^",^`\\]*[^",^`\\\s])?'
+_STRING_VALUES = re.compile(f"-(?:{_EXACT_VALUE})|(?:{_STRING_VALUE})(?:,(?:{_STRING_VALUE}))*")
 # A date filter's range of days, e.g. `2025/02/01 to 2025/04/01`, which leaves out its end.
 _DATE_RANGE = re.compile(r"(\d{4})/(\d{2})/(\d{2}) to (\d{4})/(\d{2})/(\d{2})")
 # A Looker expression's spaces and comments, which it drops, and its strings, which it keeps.
@@ -198,6 +200,43 @@ _PARAMETER_TYPES = {"date": "DATE", "number": "FLOAT64", "string": "STRING"}
 _RELATIONSHIPS = ("many_to_one", "one_to_one", "one_to_many", "many_to_many")
 _DEFAULT_RELATIONSHIP = "many_to_one"
 _FIELD_KINDS = ("parameters", "filters", "dimensions", "dimension_groups", "measures")
+# By a custom measure's type, the types of the measures Looker aggregates it as when built on, as
+# its SQL shows, e.g. a `count_distinct` on a `sum` measure sums.
+_AGGREGATED_AS_MEASURE = {
+    "count_distinct": ("sum", "count", "average_distinct"),
+    "sum_distinct": ("sum",),
+}
+# The parameters of a measure a custom measure of its name can read in its place.
+_REUSABLE_MEASURE = {
+    "name",
+    "type",
+    "sql",
+    "filters__all",
+    "label",
+    "description",
+    "value_format",
+    "value_format_name",
+    "hidden",
+    "group_label",
+    "view_label",
+}
+# A measure's parameters that leave its number alone, besides its name and filters.
+_MEASURE_PRESENTATION = (
+    "name",
+    "filters__all",
+    "label",
+    "description",
+    "group_label",
+    "group_item_label",
+    "view_label",
+    "value_format",
+    "value_format_name",
+    "drill_fields",
+    "html",
+    "link",
+    "hidden",
+    "tags",
+)
 # Each explore can add to these, e.g. a relationship to a view only it joins, or a LookML view's
 # field only it converts; the rest must agree.
 _UNITED = ("calculations", "relationships", *_FIELD_KINDS, "sets")
@@ -1449,11 +1488,16 @@ class _Converter:
 
     def custom_measure(self, custom: _Custom, case_sensitive: bool) -> dict[str, Any]:
         """A dashboard's custom measure on a native measure as a `number` over its metric,
-        filtered as Looker filters it, e.g. `AGG(opportunities.amount) FILTER (WHERE ...)`."""
+        filtered as Looker filters it, e.g. `AGG(opportunities.amount) FILTER (WHERE ...)`.
+        Looker aggregates it as its measure where its own `type` differs as
+        `_AGGREGATED_AS_MEASURE` lists."""
         view, name, definition, _ = self.operand(custom.field["based_on"])
         if self.lookml_measure(view, definition) is None:
             raise _Skip("custom measure on a measure Looker doesn't aggregate")
-        if custom.field.get("type") != definition.get("type"):
+        custom_type, base_type = custom.field.get("type"), definition.get("type")
+        if custom_type != base_type and base_type not in _AGGREGATED_AS_MEASURE.get(
+            custom_type, ()
+        ):
             raise _Skip("custom measure of another type than its measure's")
         if isinstance(self.result(view, name, "measures"), _Skip):
             raise _Skip("custom measure on a skipped measure")
@@ -1485,6 +1529,11 @@ class _Converter:
         sql: exp.Expr = exp.func("AGG", self.path(view, name))
         if conditions:
             sql = exp.Filter(this=sql, expression=exp.Where(this=exp.and_(*conditions)))
+        # Its SQL reads fields by path, so LookML syntax in it can only come from a filter's
+        # value: `;;` would end its `sql` block, `{{` or `{%` start Liquid, `${` read a field.
+        written = sql.sql(_LOOKML_DIALECT)
+        if re.search(r";;|\{\{|\{%|\$\{", written):
+            raise _Skip("custom measure filter on a value LookML's SQL can't hold")
         # Without a format of its own, it takes its measure's.
         formats = ("value_format", "value_format_name")
         formatted = custom.field if any(custom.field.get(key) for key in formats) else definition
@@ -1493,8 +1542,51 @@ class _Converter:
             **({"label": custom.field["label"]} if custom.field.get("label") else {}),
             **{key: formatted[key] for key in formats if formatted.get(key)},
             "type": "number",
-            "sql": sql.sql(_LOOKML_DIALECT),
+            "sql": written,
         }
+
+    def reuses_view_measure(self, custom: _Custom, measure: dict[str, Any]) -> bool:
+        """Whether the custom measure's view has a measure of its name that counts what it does:
+        its measure's aggregate, with its measure's filters and its own, e.g. a `count` filtered
+        `is_solved: yes` for a custom measure filtering `tickets.count` on `tickets.is_solved`, and,
+        where its tile shows it, with its converted `measure`'s label and format. Not one a custom
+        measure is built on, which Looker aggregates rather than its metric, nor one filtering a
+        string, as a measure's metric and a custom measure match case by different rules. Not one
+        with a parameter outside `_REUSABLE_MEASURE`, e.g. `html` or `drill_fields`, which change
+        what its tile shows, nor one in an explore or join that lists its fields, which may leave
+        it out."""
+        view, _, name = custom.field["based_on"].rpartition(".")
+        kind, candidate = self.definition(view, custom.field["measure"])
+        join = next((join for join in self.joins() if join["name"] == view), {})
+        if (
+            kind != "measures"
+            or custom.field.get("filter_expression")
+            or f"{view}.{custom.field['measure']}" in self.native
+            or candidate.keys() - _REUSABLE_MEASURE
+            or any("fields" in node for node in (self.explore, join))
+        ):
+            return False
+        _, base_measure = self.definition(view, name)
+        filters = set(self.filters(view, base_measure)) | {
+            (field, str(value))
+            for field, value in (custom.field.get("filters") or {}).items()
+            if value is not None and value != ""
+        }
+        if any(self.datatype(field) == "string" for field, _ in filters):
+            return False
+        shown = custom.field["measure"] in (custom.query.get("fields") or [])
+        return (
+            _without(candidate, *_MEASURE_PRESENTATION)
+            == _without(base_measure, *_MEASURE_PRESENTATION)
+            and set(self.filters(view, candidate)) == filters
+            and not (
+                shown
+                and any(
+                    candidate.get(key) != measure.get(key)
+                    for key in ("label", "value_format", "value_format_name")
+                )
+            )
+        )
 
     def operand(self, field: str) -> tuple[str, str, dict[str, Any], str]:
         """A field a custom measure reads, e.g. `orders.closed_month`: its view, name, definition
@@ -1533,14 +1625,20 @@ class _Converter:
             return exp.and_(moment >= low, moment < high)
         if datatype != "string" or value.lower() in ("null", "-null"):
             return _condition(column, value, datatype)
-        if not _EXACT_VALUES.fullmatch(value) or re.search(r"\b(?i:null|empty)\b", value):
+        if not _STRING_VALUES.fullmatch(value) or re.search(r"\b(?i:null|empty)\b", value):
             raise _Skip("custom measure filter on a string it can't translate")
-        lower = self.lowers(field, case_sensitive)
-        text = (lambda node: exp.func("LOWER", node)) if lower else (lambda node: node)
-        values = re.findall(_EXACT_VALUE, value.removeprefix("-"))
-        matched = exp.or_(
-            *(text(column).eq(text(exp.Literal.string(v.strip('"')))) for v in values)
-        )
+        # Looker writes `UPPER(x) = UPPER('v')`, and `LIKE` for an unquoted value with a wildcard.
+        insensitive = self.lowers(field, case_sensitive)
+
+        def text(node: exp.Expr) -> exp.Expr:
+            return exp.func("UPPER", node) if insensitive else node
+
+        def matches(v: str) -> exp.Expr:
+            pattern = not v.startswith('"') and re.search("[%_]", v)
+            literal = text(exp.Literal.string(v.strip('"')))
+            return text(column).like(literal) if pattern else text(column).eq(literal)
+
+        matched = exp.or_(*(matches(v) for v in re.findall(_STRING_VALUE, value.removeprefix("-"))))
         if value.startswith("-"):
             return exp.or_(exp.not_(matched), column.is_(exp.null()))
         return matched
@@ -2355,8 +2453,9 @@ def _condition(sql: exp.Expr, value: str, datatype: str) -> exp.Expr:
             raise _Skip("filter on a string")
         case "-null" | "not null":
             return exp.not_(is_null)
-    if datatype == "yesno" and value.lower() in ("yes", "no"):
-        return sql if value.lower() == "yes" else exp.not_(exp.func("COALESCE", sql, exp.false()))
+    # Looker reads `yes,` as `yes`: it drops the empty value after the comma.
+    if datatype == "yesno" and value.lower() in ("yes", "yes,", "no"):
+        return sql if value.lower() != "no" else exp.not_(exp.func("COALESCE", sql, exp.false()))
     if datatype == "number" and (match := _NUMBER_FILTER.fullmatch(value)):
         return _COMPARISONS[match[1] or "="](sql, exp.Literal.number(match[2]))
     if datatype == "string" and not _STRING_SYNTAX.search(value):
@@ -2574,7 +2673,8 @@ def _convert(
             customs.setdefault(custom.query.get("explore", ""), []).append(custom)
     native = frozenset(c.field["based_on"] for by_explore in customs.values() for c in by_explore)
     # The custom measures that become measures of their own, with the explore and view they're on.
-    generated: list[tuple[_Custom, str, str, dict[str, Any]]] = []
+    # Each also says whether it reads its view's measure of its name, which counts the same.
+    generated: list[tuple[_Custom, str, str, dict[str, Any], bool]] = []
     case_sensitive = parsed.get("case_sensitive") != "no"
 
     def skip(custom: _Custom, reason: str) -> None:
@@ -2750,7 +2850,8 @@ def _convert(
             except _Skip as reason:
                 skip(custom, str(reason))
                 continue
-            generated.append((custom, explore, view, measure))
+            reuses = converter.reuses_view_measure(custom, measure)
+            generated.append((custom, explore, view, measure, reuses))
     for view in skipped.get(_PARAMETER_JOIN, []):
         logger.warning("Skipped the join to %s: its sql_on reads a Liquid parameter", view)
     # Bind the to-one joins first so fan-out detection sees all of each target's lookup keys.
@@ -2799,16 +2900,29 @@ def _convert(
     reserved: dict[str, set[str]] = {}
     promoted: dict[tuple[str, str], tuple[dict[str, Any], str, set[str]]] = {}
     renames: dict[int, dict[str, str]] = {}
-    for custom, explore, view, measure in generated:
+    for custom, explore, view, measure, reuses in generated:
         target, name = copies.get((explore, view), view), measure["name"]
         names = reserved.setdefault(target, _field_names(lookml_views[target]))
-        same, _, origins = promoted.setdefault((target, name), (measure, view, set()))
-        if name in names or same != measure:
-            skip(custom, "custom measure named like another field")
-            continue
-        if not origins:
-            lookml_views[target].setdefault("measures", []).append(measure)
-        origins.add(explore)
+        if name in names:
+            # Where its tile shows both, or filters both differently, reading one
+            # field would drop a column or a filter.
+            native = f"{view}.{name}"
+            fields, filters = custom.query.get("fields") or [], custom.query.get("filters") or {}
+            if (
+                not reuses
+                or {name, native} <= set(fields)
+                or (name in filters and native in filters and filters[name] != filters[native])
+            ):
+                skip(custom, "custom measure named like another field")
+                continue
+        else:
+            same, _, origins = promoted.setdefault((target, name), (measure, view, set()))
+            if same != measure:
+                skip(custom, "custom measure named like another field")
+                continue
+            if not origins:
+                lookml_views[target].setdefault("measures", []).append(measure)
+            origins.add(explore)
         renames.setdefault(id(custom.query), {})[name] = f"{view}.{name}"
         custom.query["dynamic_fields"].remove(custom.field)
         if not custom.query["dynamic_fields"]:
@@ -2817,7 +2931,7 @@ def _convert(
     # sharing the view hides it, as Looker shows a custom measure only on its own tile.
     hidden: dict[str, list[str]] = {}
     for (target, name), (_, view, origins) in promoted.items():
-        for explore in explore_views[view].keys() - origins if origins else ():
+        for explore in explore_views[view].keys() - origins:
             if copies.get((explore, view), view) == target:
                 hidden.setdefault(explore, []).append(f"-{view}.{name}")
     for lookml_explore in lookml_explores:

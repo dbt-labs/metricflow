@@ -2991,12 +2991,13 @@ def test_converted_dashboard_reads_the_converted_explores() -> None:
 
 
 def _custom_conversion(
-    tmp_path: Path, tile: dict[str, Any], patch: tuple[str, str, str] | None = None
+    tmp_path: Path, tile: dict[str, Any], *patches: tuple[str, str, str] | None
 ) -> tuple[Conversion, dict[str, Any]]:
-    """The shop model, with `patch[1]` made `patch[2]` in its file `patch[0]`, converted with a
-    tile reading a custom measure `x` on `revenue.annual_revenue`; and the converted tile."""
+    """The shop model, with each patch's `patch[1]` made `patch[2]` in its file `patch[0]`,
+    converted with a tile reading a custom measure `x` on `revenue.annual_revenue`; and the
+    converted tile."""
     shutil.copytree(MODEL.parent, tmp_path, dirs_exist_ok=True)
-    if patch:
+    for patch in filter(None, patches):
         (tmp_path / patch[0]).write_text((tmp_path / patch[0]).read_text().replace(*patch[1:]))
     custom = {"measure": "x", "based_on": "revenue.annual_revenue", "type": "sum"}
     tile = {"model": "shop", "explore": "revenue", "fields": ["x"], "dynamic_fields": [{}], **tile}
@@ -3029,13 +3030,18 @@ _ONBOARDED = {"account_facts.onboarded_date": "2025/02/01 to 2025/04/01"}
 _MONTHS = "extract_months(${revenue.month_month}) = 4 # Q2\nOR trunc_months(${revenue.month_month}) = trunc_months(now())"
 _ITS = "custom measure filter expression it can't translate"
 _NAMED = "custom measure named like another field"
+_UNHELD = "custom measure filter on a value LookML's SQL can't hold"
 _ZONE = "custom measure filter on a time in another timezone"
 
 
 # Each custom measure Looker filters as the converted does, and, with a skip's reason, one it
 # can't be sure of, which stays on its tile.
 _CUSTOM_CASES = [
-    ({"filters": {"revenue.tier": '"Free_x",Pro'}}, {}, None, "LOWER(revenue.tier) = LOWER('Free_x') OR LOWER(revenue.tier) = LOWER('Pro')"),
+    ({"filters": {"revenue.tier": '"Free_x",Pro'}}, {}, None, "UPPER(revenue.tier) = UPPER('Free_x') OR UPPER(revenue.tier) = UPPER('Pro')"),
+    ({"filters": {"revenue.tier": "Pro%,%_x,Enterprise"}}, {}, None, "UPPER(revenue.tier) LIKE UPPER('Pro%') OR UPPER(revenue.tier) LIKE UPPER('%_x') OR UPPER(revenue.tier) = UPPER('Enterprise')"),
+    ({"filters": {"revenue.tier": "%pro%"}}, {}, _SENSITIVE, "revenue.tier LIKE '%pro%'"),
+    ({"filters": {"revenue.is_cbp": "yes,"}}, {}, None, "revenue.is_cbp"),
+    ({"type": "count_distinct", "filters": {"revenue.tier": "Pro"}}, {}, None, "UPPER(revenue.tier) = UPPER('Pro')"),
     ({"filters": {"revenue.tier": "-Pro"}}, {}, _SENSITIVE, "NOT revenue.tier = 'Pro' OR revenue.tier IS NULL"),
     ({"filters": {"revenue.days_since_onboarded": 0}}, {}, None, "revenue.days_since_onboarded = 0"),
     ({"filters": _ONBOARDED}, {}, _LA, "DATE(accounts.account_facts.onboarded_raw) >= CAST('2025-02-01' AS DATE) AND DATE(accounts.account_facts.onboarded_raw) < CAST('2025-04-01' AS DATE)"),
@@ -3048,12 +3054,21 @@ _CUSTOM_CASES = [
     ({"filter_expression": _MONTHS}, {"query_timezone": "user_timezone"}, None, _ITS),
     ({"filter_expression": "extract_months(${revenue.month_year}) = 4"}, {}, None, "custom measure on a field it can't read"),
     ({"filters": {"revenue.tier": "Pro%,-Free"}}, {}, None, "custom measure filter on a string it can't translate"),
+    ({"filters": {"revenue.tier": "-%pro%"}}, {}, None, "custom measure filter on a string it can't translate"),
+    ({"filters": {"revenue.tier": "%;;%"}}, {}, None, _UNHELD),
+    ({"filters": {"revenue.tier": "%{{ 1 }}%"}}, {}, None, _UNHELD),
+    ({"filters": {"revenue.tier": "{% if x %}"}}, {}, None, _UNHELD),
+    ({"filters": {"revenue.tier": "%${revenue.tier}%"}}, {}, None, _UNHELD),
+    ({"filter_expression": 'substring(${revenue.tier},0,1) = ";;"'}, {}, None, _UNHELD),
+    ({"filter_expression": 'substring(${revenue.tier},0,1) = "{{ 1 }}"'}, {}, None, _UNHELD),
+    ({"filters": {"revenue.is_cbp": "no,"}}, {}, None, "filter on a yesno"),
+    ({"type": "count"}, {}, None, "custom measure of another type than its measure's"),
+    ({"type": "sum_distinct", "based_on": "revenue.free_customers"}, {}, None, "custom measure of another type than its measure's"),
     ({"filter_expression": "substring(${revenue.tier},0,1) = 6"}, {}, None, _ITS),
     ({"filter_expression": 'substring(__looker_field_2,0,1) = "6"'}, {}, None, _ITS),
     ({"filter_expression": '${revenue.tier} = "Pro"'}, {}, None, _ITS),
     ({}, {}, _GRANTED, "custom measure in a model with access grants"),
     ({}, {}, _LISTED, "custom measure on a view whose fields the explore lists"),
-    ({"type": "count_distinct"}, {}, None, "custom measure of another type than its measure's"),
     ({"measure": "tier"}, {}, None, _NAMED),
     ({"measure": "month_month"}, {}, None, _NAMED),
     ({"filters": {"accounts.region": "EU"}}, {}, _INNER, "custom measure filter on a join that drops rows"),
@@ -3070,7 +3085,7 @@ def test_custom_measure_converts_only_where_looker_filters_as_its_metric_does(
     (revenue,) = lkml.load(conversion.lookml["revenue.view.lkml"])["views"]
     model = lkml.load(conversion.lookml["sandbox.model.lkml"])
     explores = model["explores"]
-    if expected.startswith("custom measure"):
+    if expected.startswith(("custom measure", "filter on")):
         # Its tile reads the converted model, which declares the grants its explores require.
         grants = {grant["name"] for grant in model.get("access_grants", [])}
         assert grants >= set(explores[0].get("required_access_grants", []))
@@ -3090,6 +3105,135 @@ def test_custom_measure_converts_only_where_looker_filters_as_its_metric_does(
     assert "dynamic_fields" not in tile
     # Another explore sharing the view reads its relationships from its own base, so hides it.
     assert [e.get("fields") for e in explores] == [None, ["ALL_FIELDS*", "-revenue.x"]]
+
+
+_ROW_COUNTS = ("revenue.view.lkml", "measure: Revenue {", 'measure: row_count { type: count }\n  measure: cbp_rows { type: count filters: [is_cbp: "yes"] }\n  measure: pro_rows { type: count filters: [tier: "Pro"] }\n  measure: Revenue {')  # fmt: skip
+
+
+_CBP = {"revenue.is_cbp": "yes"}
+
+
+@pytest.mark.parametrize(
+    ("custom", "tile", "reads"),
+    [
+        ({"based_on": "revenue.row_count", "filters": _CBP}, {}, True),
+        ({"based_on": "revenue.row_count", "filters": {"revenue.is_cbp": "no"}}, {}, False),
+        ({"based_on": "revenue.row_count"}, {}, False),
+        # The measure it's built on stays Looker's own aggregate, not its metric.
+        ({"based_on": "revenue.cbp_rows"}, {}, False),
+        # Its metric matches a string unlike Looker's custom measure, e.g. regardless of case.
+        (
+            {
+                "measure": "pro_rows",
+                "based_on": "revenue.row_count",
+                "filters": {"revenue.tier": "Pro"},
+            },
+            {},
+            False,
+        ),
+        # Looker ignores a filter without a value.
+        (
+            {"based_on": "revenue.row_count", "filters": {**_CBP, "revenue.tier": None}},
+            {},
+            True,
+        ),
+        # The measure would show another label or format, where its tile shows it.
+        ({"based_on": "revenue.row_count", "filters": _CBP, "label": "CBP"}, {}, False),
+        (
+            {"based_on": "revenue.row_count", "filters": _CBP, "value_format_name": "percent_2"},
+            {},
+            False,
+        ),
+        (
+            {"based_on": "revenue.row_count", "filters": _CBP, "label": "CBP"},
+            {"fields": ["revenue.cbp_rows"]},
+            True,
+        ),
+        # Its tile would lose a filter, or a column, where it reads both.
+        (
+            {"based_on": "revenue.row_count", "filters": _CBP},
+            {"filters": {"cbp_rows": ">10", "revenue.cbp_rows": "<20"}},
+            False,
+        ),
+        (
+            {"based_on": "revenue.row_count", "filters": _CBP},
+            {"filters": {"cbp_rows": ">10", "revenue.cbp_rows": ">10"}},
+            True,
+        ),
+        (
+            {"based_on": "revenue.row_count", "filters": _CBP},
+            {"fields": ["cbp_rows", "revenue.cbp_rows"]},
+            False,
+        ),
+    ],
+)
+def test_custom_measure_reads_the_measure_of_its_name_only_where_it_counts_the_same(
+    tmp_path: Path, custom: dict[str, Any], tile: dict[str, Any], reads: bool
+) -> None:
+    custom = {"measure": "cbp_rows", "type": "count", **custom}
+    name = custom["measure"]
+    fields = tile.get("fields", [name])
+    conversion, tile = _custom_conversion(
+        tmp_path, {"fields": fields, "dynamic_fields": [custom], **tile}, _ROW_COUNTS
+    )
+    (revenue,) = lkml.load(conversion.lookml["revenue.view.lkml"])["views"]
+    (measure,) = (m for m in revenue["measures"] if m["name"] == name)
+    if custom["based_on"] != f"revenue.{name}":
+        assert measure == {"type": "number", "sql": f"AGG(revenue.{name})", "name": name}
+    if reads:
+        assert (tile["fields"], "dynamic_fields" in tile) == ([f"revenue.{name}"], False)
+        assert _NAMED not in conversion.skipped
+    else:
+        assert (tile["fields"], tile["dynamic_fields"]) == (fields, [custom])
+        assert conversion.skipped[_NAMED] == [f"shop.dashboard.lookml: {name}"]
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        # The measure shows something else than its count, or links it.
+        ("revenue.view.lkml", 'filters: [is_cbp: "yes"] }', 'filters: [is_cbp: "yes"] html: x ;; }'),
+        ("revenue.view.lkml", 'filters: [is_cbp: "yes"] }', 'filters: [is_cbp: "yes"] drill_fields: [tier] }'),
+        # The converted tile can't read a measure its explore leaves out.
+        ("shop.model.lkml", "explore: revenue {", "explore: revenue { fields: [ALL_FIELDS*, -revenue.cbp_rows]"),
+    ],
+)  # fmt: skip
+def test_custom_measure_reads_no_measure_shown_otherwise_or_left_out(
+    tmp_path: Path, patch: tuple[str, str, str]
+) -> None:
+    custom = {
+        "measure": "cbp_rows",
+        "type": "count",
+        "based_on": "revenue.row_count",
+        "filters": _CBP,
+    }
+    conversion, tile = _custom_conversion(
+        tmp_path, {"fields": ["cbp_rows"], "dynamic_fields": [custom]}, _ROW_COUNTS, patch
+    )
+    assert (tile["fields"], tile["dynamic_fields"]) == (["cbp_rows"], [custom])
+    assert conversion.skipped[_NAMED] == ["shop.dashboard.lookml: cbp_rows"]
+
+
+_AGGREGATES = ("revenue.view.lkml", "measure: Revenue {", "measure: row_count { type: count }\n  measure: distinct_revenue { type: average_distinct sql: ${TABLE}.revenue ;; }\n  measure: Revenue {")  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("custom_type", "based_on"),
+    [
+        ("sum_distinct", "annual_revenue"),
+        ("count_distinct", "row_count"),
+        ("count_distinct", "distinct_revenue"),
+    ],
+)
+def test_custom_measure_of_another_type_aggregates_as_its_measure(
+    tmp_path: Path, custom_type: str, based_on: str
+) -> None:
+    custom = {"type": custom_type, "based_on": f"revenue.{based_on}"}
+    conversion, tile = _custom_conversion(tmp_path, {"dynamic_fields": [custom]}, _AGGREGATES)
+    (revenue,) = lkml.load(conversion.lookml["revenue.view.lkml"])["views"]
+    (measure,) = (m for m in revenue["measures"] if m["name"] == "x")
+    assert measure["sql"] == f"AGG(revenue.{based_on})"
+    assert (tile["fields"], "dynamic_fields" in tile) == (["revenue.x"], False)
 
 
 def test_converted_tile_renames_its_custom_measure_only_where_it_names_fields(
