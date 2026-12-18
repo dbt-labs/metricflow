@@ -25,3 +25,33 @@ Where dbtsl differs from dbt v2: messages say `dbtsl eval` where Rust says `dbt 
 stop as soon as they are retired or replaced and their last trial ends, and `Servers.close` stops
 the rest, where Rust does so as it drops them; and `clientInfo` is `dbt-metricflow-sql`.
 """
+
+from __future__ import annotations
+
+from dbt_metricflow_sql.evals_v2.wizard.acp import Servers, Wizard, prompt
+from dbt_metricflow_sql.evals_v2.wizard.locate import WizardNotFound
+from dbt_metricflow_sql.evals_v2.wizard.transcript import (
+    AgentError,
+    AgentRun,
+    Answered,
+    InfraError,
+    RunEnd,
+    ToolCall,
+    Usage,
+    parse_answer,
+)
+
+__all__ = [
+    "AgentError",
+    "AgentRun",
+    "Answered",
+    "InfraError",
+    "RunEnd",
+    "Servers",
+    "ToolCall",
+    "Usage",
+    "Wizard",
+    "WizardNotFound",
+    "parse_answer",
+    "prompt",
+]
