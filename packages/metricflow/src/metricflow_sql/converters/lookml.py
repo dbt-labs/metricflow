@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import copy
 import fnmatch
+import functools
 import json
 import logging
 import operator
@@ -97,23 +98,36 @@ _STRING_SYNTAX = re.compile(r"[,^`]|\bEMPTY\b", re.IGNORECASE)
 _EXACT_VALUE = r'"[^"\\]*"|[^-",%_^`\\\s](?:[^",%_^`\\]*[^",%_^`\\\s])?'
 _STRING_VALUE = r'"[^"\\]*"|[^-",^`\\\s](?:[^",^`\\]*[^",^`\\\s])?'
 _STRING_VALUES = re.compile(f"-(?:{_EXACT_VALUE})|(?:{_STRING_VALUE})(?:,(?:{_STRING_VALUE}))*")
-# A date filter's range of days, e.g. `2025/02/01 to 2025/04/01`, which leaves out its end.
-_DATE_RANGE = re.compile(r"(\d{4})/(\d{2})/(\d{2}) to (\d{4})/(\d{2})/(\d{2})")
-# A Looker expression's spaces and comments, which it drops, and its strings, which it keeps.
-_EXPRESSION_SPACE = re.compile(r'("(?:[^"\\]|\\.)*")|\s+|#[^\n]*')
-# One of the terms a custom measure's filter expression ORs, without spaces, followed by the next.
-_EXPRESSION_TERM = re.compile(
-    r'(?:substring\(\$\{(?P<string>\w+\.\w+)\},[01],1\)="(?P<char>[^"\\$]*)"'
-    r"|extract_months\(\$\{(?P<month>\w+\.\w+)\}\)=(?P<number>\d+)"
-    r"|trunc_months\(\$\{(?P<current>\w+\.\w+)\}\)=trunc_months\(now\(\)\))(?=OR.|$)",
+# A date filter's days: a range, e.g. `2025/02/01 to 2025/04/01`, which leaves out its end, or the
+# days `before` one or `after` one, which keeps it; or NULL too, e.g. `null,after 2021/07/31`.
+_DAY = r"\d{4}/\d{2}/\d{2}"
+_DATE_FILTER = re.compile(
+    rf"(?:(?P<null>(?i:null)),)?(?:(?P<low>{_DAY}) to (?P<high>{_DAY})"
+    rf"|before (?P<before>{_DAY})|after (?P<after>{_DAY}))"
+)
+# A date filter on the current period or the one before, e.g. `this week`, or `last month`,
+# which Looker also writes `1 month ago for 1 month`.
+_RELATIVE_DATE = re.compile(
+    r"(?P<qualifier>this|last) (?P<unit>week|month|quarter|year)"
+    r"|1 (?P<ago>week|month|quarter|year) ago for 1 (?P=ago)",
+    re.I,
+)
+_UNTRANSLATED = "custom measure filter expression it can't translate"
+# A Looker expression's tokens: a string, a field, a number, a name, a comparison or punctuation;
+# and its spaces and comments, which it drops.
+_EXPRESSION_TOKEN = re.compile(
+    r'\s+|#[^\n]*|(?P<string>"(?:[^"\\]|\\.)*")|\$\{(?P<field>\w+\.\w+)\}|(?P<number>\d+)'
+    r"|(?P<name>[a-z_]+)|(?P<symbol>>=|<=|!=|[=<>(),])",
     re.IGNORECASE,
 )
-# A field a table calculation reads, e.g. `${x:total}`, or a string, whose text stays as it is.
-_EXPRESSION_FIELD = re.compile(r'"(?:[^"\\]|\\.)*"|\$\{(\w+)(:\w+)?\}')
+# A field a table calculation reads, e.g. `${x:total}`, or a comment, a string or a filter
+# string, e.g. matches_filter's `` `${x}` ``, whose text stays as it is.
+_EXPRESSION_FIELD = re.compile(r'#[^\n]*|"(?:[^"\\]|\\.)*"|`[^`]*`|\$\{(\w+)(:\w+)?\}')
 # Where a tile or query names fields, as one, a sort on one, e.g. `x desc 0`, or a mapping's keys.
 _FIELD_PATHS = (
-    "fields pivots sorts hidden_fields hidden_series hidden_pivots column_order filters series_*"
-    " conditional_formatting.fields y_axes.series.id y_axes.series.axisId join_fields.field_name"
+    "fields pivots sorts hidden_fields hidden_series hidden_pivots.*.measure_names"
+    " filters series_* conditional_formatting.fields y_axes.series.id y_axes.series.axisId"
+    " join_fields.field_name"
     " query_fields.measures.name query_fields.measures.suggest_dimension"
 )
 
@@ -321,6 +335,8 @@ class _Converter:
     crossing: dict[tuple[str, str], str] = field(default_factory=dict)
     """By view and measure filtering on other views' fields, how it keeps its type, see
     `lookml_measure`: `fold` or `native`."""
+    week_start_day: str = "monday"
+    """The model's first day of the week, which Looker's week filters start on."""
 
     def __post_init__(self) -> None:
         self.base = self.explore.get("view_name", self.explore["name"])
@@ -1490,15 +1506,21 @@ class _Converter:
         """A dashboard's custom measure on a native measure as a `number` over its metric,
         filtered as Looker filters it, e.g. `AGG(opportunities.amount) FILTER (WHERE ...)`.
         Looker aggregates it as its measure where its own `type` differs as
-        `_AGGREGATED_AS_MEASURE` lists."""
+        `_AGGREGATED_AS_MEASURE` lists. On a `number`, which Looker can't filter, it's that
+        measure, whatever its `type`, as Looker writes the measure's SQL, required fields too."""
         view, name, definition, _ = self.operand(custom.field["based_on"])
-        if self.lookml_measure(view, definition) is None:
-            raise _Skip("custom measure on a measure Looker doesn't aggregate")
+        filtered = custom.field.get("filter_expression") or any(
+            value is not None and value != ""
+            for value in (custom.field.get("filters") or {}).values()
+        )
         custom_type, base_type = custom.field.get("type"), definition.get("type")
-        if custom_type != base_type and base_type not in _AGGREGATED_AS_MEASURE.get(
-            custom_type, ()
-        ):
-            raise _Skip("custom measure of another type than its measure's")
+        if base_type != "number" or filtered:
+            if self.lookml_measure(view, definition) is None:
+                raise _Skip("custom measure on a measure Looker doesn't aggregate")
+            if custom_type != base_type and base_type not in _AGGREGATED_AS_MEASURE.get(
+                custom_type, ()
+            ):
+                raise _Skip("custom measure of another type than its measure's")
         if isinstance(self.result(view, name, "measures"), _Skip):
             raise _Skip("custom measure on a skipped measure")
         join = next((join for join in self.joins() if join["name"] == view), {})
@@ -1511,21 +1533,65 @@ class _Converter:
             if value is not None and value != ""
         ]
         if custom.field.get("filter_expression"):
-            conditions.append(self.expression(custom.field["filter_expression"], timezone))
+            conditions.append(
+                self.expression(custom.field["filter_expression"], timezone, case_sensitive)
+            )
         # Its metric matches its measure's string filters regardless of case, as Looker does only
         # where they aren't case sensitive.
         for filtered, _ in self.filters(view, definition):
             if self.datatype(filtered) == "string" and not self.lowers(filtered, case_sensitive):
                 raise _Skip("custom measure on a measure filtered case sensitively")
-        # Looker joins the views its filters read, and their joins' `sql_where` then filters the
-        # tile's other fields too, where its SQL reads them through relationships without.
-        read = {name.rpartition(".")[0] for name in custom.field.get("filters") or {}}
-        read |= set(re.findall(r"\$\{(\w+)\.", custom.field.get("filter_expression") or ""))
-        joins = {join["name"]: join for join in self.joins()}
-        through = {joined for name in read for joined in self.paths.get(name, [])}
-        for joined in through - set(self.paths[view]):
-            if joins[joined].get("sql_where") or self.inner_join_where(joins[joined]):
-                raise _Skip("custom measure filter on a join that drops rows")
+        # A `number`'s metric reads the metrics of the measures it reads, which match a string
+        # filter with LOWER, where Looker's SQL for the number writes UPPER.
+        measures, seen = [(view, definition)], {(view, name)}
+        while measures:
+            measure_view, measure = measures.pop()
+            if measure is not definition and any(
+                self.datatype(filtered) == "string"
+                for filtered, _ in self.filters(measure_view, measure)
+            ):
+                raise _Skip("custom measure on a number reading a measure that filters a string")
+            if measure.get("type") == "number":
+                for match in _REF.finditer(measure.get("sql") or ""):
+                    read = _target(measure_view, match)
+                    kind, read_definition = self.definition(*read)
+                    if kind == "measures" and read not in seen:
+                        seen.add(read)
+                        measures.append((read[0], read_definition))
+        # Where its query uses it, Looker joins the views its filters read, and their joins'
+        # `sql_where` then filters the query's other fields too, where its SQL reads them through
+        # relationships without, unless the query's own fields or filters join them already.
+        fields, filters = custom.query.get("fields") or [], custom.query.get("filters") or {}
+        others = [
+            entry for entry in custom.query.get("dynamic_fields") or [] if entry is not custom.field
+        ]
+        measure_name = custom.field["measure"]
+        if (
+            measure_name in fields
+            or measure_name in filters
+            or re.search(
+                rf"\$\{{{re.escape(measure_name)}\b",
+                json.dumps([others, custom.query.get("filter_expression")]),
+            )
+        ):
+            filter_views = {name.rpartition(".")[0] for name in custom.field.get("filters") or {}}
+            filter_views |= set(
+                re.findall(r"\$\{(\w+)\.", custom.field.get("filter_expression") or "")
+            )
+            query_fields = {name for name in fields if "." in name}
+            query_fields |= {
+                name for name, value in filters.items() if "." in name and value not in (None, "")
+            }
+            query_joins = {
+                join
+                for name in query_fields
+                for join in self.paths.get(name.rpartition(".")[0], [])
+            }
+            joins = {join["name"]: join for join in self.joins()}
+            filter_joins = {join for name in filter_views for join in self.paths.get(name, [])}
+            for each in filter_joins - set(self.paths[view]) - query_joins:
+                if joins[each].get("sql_where") or self.inner_join_where(joins[each]):
+                    raise _Skip("custom measure filter on a join that drops rows")
         sql: exp.Expr = exp.func("AGG", self.path(view, name))
         if conditions:
             sql = exp.Filter(this=sql, expression=exp.Where(this=exp.and_(*conditions)))
@@ -1537,12 +1603,23 @@ class _Converter:
         # Without a format of its own, it takes its measure's.
         formats = ("value_format", "value_format_name")
         formatted = custom.field if any(custom.field.get(key) for key in formats) else definition
+        # Looker groups by a number's required fields, so it converts only with all of them.
+        required = (definition.get("required_fields") or []) if base_type == "number" else []
+
+        def converted(entry: str) -> bool:
+            target, _, field_name = entry.rpartition(".")
+            kind, _ = self.definition(target or view, field_name)
+            return bool(kind) and not isinstance(self.result(target or view, field_name), _Skip)
+
+        if not all(map(converted, required)):
+            raise _Skip("custom measure on a measure whose required fields are skipped")
         return {
             "name": custom.field["measure"],
             **({"label": custom.field["label"]} if custom.field.get("label") else {}),
             **{key: formatted[key] for key in formats if formatted.get(key)},
             "type": "number",
             "sql": written,
+            **({"required_fields": required} if required else {}),
         }
 
     def reuses_view_measure(self, custom: _Custom, measure: dict[str, Any]) -> bool:
@@ -1606,9 +1683,27 @@ class _Converter:
         self, field: str, value: str, case_sensitive: bool, timezone: str | None
     ) -> exp.Expr:
         view, name, definition, timeframe = self.operand(field)
-        datatype, column = self.datatype(field), self.path(view, name)
-        if datatype == "date" and (days := _DATE_RANGE.fullmatch(value)):
-            ends = [date(*map(int, days.groups()[i : i + 3])) for i in (0, 3)]
+        datatype = self.datatype(field)
+        if datatype == "date" and (days := _DATE_FILTER.fullmatch(value)):
+            try:
+                ends = {
+                    end: date(*map(int, day.split("/")))
+                    for end, day in (
+                        ("low", days["low"] or days["after"]),
+                        ("high", days["high"] or days["before"]),
+                    )
+                    if day
+                }
+            except ValueError:
+                raise _Skip("custom measure filter on a date it can't translate") from None
+            # Looker starts a day at its midnight in the query's timezone, which a day can skip
+            # or repeat when its clocks change.
+            if (
+                self.converts({**definition, "convert_tz": "yes"})
+                and _is_zone(timezone)
+                and not all(_regular_midnight(day, timezone) for day in ends.values())
+            ):
+                raise _Skip("custom measure filter on a date it can't translate")
             # Looker filters a time it shows unconverted, e.g. in UTC, from the days' midnights
             # in the query's timezone.
             if (
@@ -1618,14 +1713,53 @@ class _Converter:
                 and _is_zone(timezone)
             ):
                 moment = self.timeframe(view, definition, "raw")
-                low, high = (_utc(day, timezone) for day in ends)
+                try:
+                    bounds = {end: _utc(day, timezone) for end, day in ends.items()}
+                except OverflowError:
+                    raise _Skip("custom measure filter on a date it can't translate") from None
             else:
                 moment = self.day(field, timezone, filtered=True)
-                low, high = (exp.cast(exp.Literal.string(str(day)), "DATE") for day in ends)
-            return exp.and_(moment >= low, moment < high)
+                bounds = {
+                    end: exp.cast(exp.Literal.string(str(day)), "DATE") for end, day in ends.items()
+                }
+            low, high = bounds.get("low"), bounds.get("high")
+            within = exp.and_(
+                *([moment.copy() >= low] if low else []), *([moment.copy() < high] if high else [])
+            )
+            return exp.or_(moment.is_(exp.null()), within) if days["null"] else within
+        # Looker filters the period from its first day in the query's timezone, e.g. `last month`
+        # from the first of the month before, to the first day of the period after. Its weeks
+        # start on Mondays unless the model says otherwise.
+        if datatype == "date" and (period := _RELATIVE_DATE.fullmatch(value)):
+            unit = (period["unit"] or period["ago"]).upper()
+            if (
+                not _is_zone(timezone)
+                or (unit == "WEEK" and self.week_start_day != "monday")
+                or (self.converts(definition) and not _regular_midnights(timezone))
+            ):
+                raise _Skip("custom measure filter on a date it can't translate")
+            today = exp.func("CURRENT_DATE", exp.Literal.string(timezone), dialect=_BIGQUERY)
+            current = _truncated(today, unit)
+            if period["ago"] or period["qualifier"].lower() == "last":
+                current = exp.DateAdd(
+                    this=current, expression=exp.Literal.number(-1), unit=exp.var(unit)
+                )
+            # Looker filters a week's underlying date before truncating it to the week.
+            if timeframe == "week":
+                field = f"{view}.{definition['name']}_date"
+                if self.operand(field)[2:] != (definition, "date"):
+                    raise _Skip("custom measure filter on a date it can't translate")
+            return _truncated(self.day(field, timezone, filtered=False), unit).eq(current)
+        column = self.path(view, name)
         if datatype != "string" or value.lower() in ("null", "-null"):
             return _condition(column, value, datatype)
-        if not _STRING_VALUES.fullmatch(value) or re.search(r"\b(?i:null|empty)\b", value):
+        values = re.findall(_STRING_VALUE, value.removeprefix("-"))
+        # Looker reads NULL in a list as the field being NULL, e.g. `HVR,NULL`.
+        if (
+            not _STRING_VALUES.fullmatch(value)
+            or re.search(r"\b(?i:empty)\b", value)
+            or (value.startswith("-") and any(v.lower() == "null" for v in values))
+        ):
             raise _Skip("custom measure filter on a string it can't translate")
         # Looker writes `UPPER(x) = UPPER('v')`, and `LIKE` for an unquoted value with a wildcard.
         insensitive = self.lowers(field, case_sensitive)
@@ -1638,7 +1772,9 @@ class _Converter:
             literal = text(exp.Literal.string(v.strip('"')))
             return text(column).like(literal) if pattern else text(column).eq(literal)
 
-        matched = exp.or_(*(matches(v) for v in re.findall(_STRING_VALUE, value.removeprefix("-"))))
+        matched = exp.or_(
+            *(column.copy().is_(exp.null()) if v.lower() == "null" else matches(v) for v in values)
+        )
         if value.startswith("-"):
             return exp.or_(exp.not_(matched), column.is_(exp.null()))
         return matched
@@ -1669,33 +1805,145 @@ class _Converter:
             raise _Skip("custom measure filter on a time it can't read")
         if (timezone != self.timezone) if self.converts(definition) else filtered:
             raise _Skip("custom measure filter on a time in another timezone")
+        # A converted `type: date` dimension's day is the UTC one, see `dimension`.
+        if not timeframe and self.converts(definition) and not self.looker_converts:
+            raise _Skip("custom measure filter on a time it can't read")
         return self.timeframe(view, definition, "date") if timeframe else self.path(view, name)
 
-    def expression(self, text: str, timezone: str | None) -> exp.Expr:
-        """A custom measure's filter expression as SQL: only ORs of a string's first character,
-        e.g. `substring(${opportunities.stage_name},0,1) = "6"`, and of a month, e.g.
-        `extract_months(${revenue.month_month}) = 4` or `trunc_months(...) = trunc_months(now())`."""
-        text, conditions, position = _EXPRESSION_SPACE.sub(lambda m: m[1] or "", text), [], 0
-        condition = None
-        while term := _EXPRESSION_TERM.match(text, position):
-            position, condition = term.end() + 2, None
-            # Looker's substring counts from 1, as BigQuery's SUBSTR, which reads 0 as 1.
-            if (field := term["string"]) and self.datatype(field) == "string":
-                view, name, _, _ = self.operand(field)
-                char = exp.Literal.string(term["char"])
-                condition = exp.func("SUBSTR", self.path(view, name), 1, 1).eq(char)
-            elif (field := term["month"]) and 1 <= (month := int(term["number"])) <= 12:
-                day = self.day(field, timezone, filtered=False)
-                condition = exp.Extract(this=exp.var("MONTH"), expression=day).eq(month)
-            elif (field := term["current"]) and _is_zone(timezone):
-                today = exp.func("CURRENT_DATE", exp.Literal.string(timezone), dialect=_BIGQUERY)
-                condition = _month(self.day(field, timezone, filtered=False)).eq(_month(today))
-            if condition is None:
-                break
-            conditions.append(condition)
-        if condition is None or position != len(text) + 2:
-            raise _Skip("custom measure filter expression it can't translate")
-        return exp.or_(*conditions)
+    def expression(self, source: str, timezone: str | None, case_sensitive: bool) -> exp.Expr:
+        """A custom measure's filter expression as SQL, as Looker writes it: ANDs, ORs and NOTs
+        of yesno fields and of comparisons, e.g. `${opportunities.stage} != "Won"`,
+        `contains(${issues.labels}, "bug")`, `substring(${opportunities.stage_name},0,1) = "6"`,
+        `extract_months(${revenue.month_month}) = 4`, `${issues.created_date} >= date(2020,7,15)`
+        or `${quota.period_month} < trunc_months(now())`."""
+        now = ("call", "now", [])
+        this_month = ("call", "trunc_months", [now])
+
+        def column(field: str) -> exp.Expr:
+            return self.path(*self.operand(field)[:2])
+
+        def text(field: str, node: exp.Expr) -> exp.Expr:
+            # Looker matches a string field regardless of case as its filters do.
+            return exp.func("UPPER", node) if self.lowers(field, case_sensitive) else node
+
+        def moment(field: str) -> exp.Expr:
+            day = self.day(field, timezone, filtered=False)
+            return _month(day) if self.operand(field)[3] == "month" else day
+
+        def current_month(field: str) -> exp.Expr:
+            # Looker's `now()` is in the query's timezone for a field it converts, else in UTC.
+            if not _is_zone(timezone):
+                raise _Skip(_UNTRANSLATED)
+            zone = timezone if self.converts(self.operand(field)[2]) else "UTC"
+            if not _regular_midnights(zone):
+                raise _Skip(_UNTRANSLATED)
+            return _month(exp.func("CURRENT_DATE", exp.Literal.string(zone), dialect=_BIGQUERY))
+
+        def today() -> exp.Expr:
+            return exp.func("CURRENT_DATE", exp.Literal.string(timezone), dialect=_BIGQUERY)
+
+        def utc_midnight(node: tuple[Any, ...]) -> exp.Expr:
+            match node:
+                case ("field", field):
+                    _, _, definition, timeframe = self.operand(field)
+                    if (
+                        timeframe == "date"
+                        and definition.get("convert_tz") == "no"
+                        and self.timezone
+                        and _is_zone(timezone)
+                    ):
+                        day = self.day(field, timezone, filtered=False)
+                        midnight = exp.func("TIMESTAMP", day, dialect=_BIGQUERY)
+                        zone = exp.Literal.string(timezone)
+                        return exp.func("DATE", midnight, zone, dialect=_BIGQUERY)
+            raise _Skip(_UNTRANSLATED)
+
+        def condition(node: tuple[Any, ...]) -> exp.Expr:
+            match node:
+                case ("or", operands):
+                    return exp.or_(*map(condition, operands))
+                case ("and", operands):
+                    return exp.and_(*map(condition, operands))
+                case ("not", inner):
+                    return exp.not_(condition(inner))
+                case ("field", field) if self.datatype(field) == "yesno":
+                    return column(field)
+                case ("call", "contains", [("field", field), ("string", part)]) if self.datatype(
+                    field
+                ) == "string" and not re.search("[%_]", part):
+                    pattern = exp.Literal.string(f"%{part}%")
+                    return text(field, column(field)).like(text(field, pattern))
+                # Another value's text matches case sensitively.
+                case (
+                    "call",
+                    "contains",
+                    [
+                        ("call", "coalesce", [("field", field), ("string", default)]),
+                        ("string", part),
+                    ],
+                ) if (  # fmt: skip
+                    self.datatype(field) == "string" and not re.search("[%_]", part)
+                ):
+                    coalesced = exp.func("COALESCE", column(field), exp.Literal.string(default))
+                    return coalesced.like(exp.Literal.string(f"%{part}%"))
+                case (symbol, left, right) if symbol in _COMPARISONS:
+                    return compare(symbol, left, right)
+            raise _Skip(_UNTRANSLATED)
+
+        def compare(symbol: str, left: Any, right: Any) -> exp.Expr:
+            op = _COMPARISONS[symbol]
+            match symbol, left, right:
+                case "=" | "<>", ("field", field), ("string", value) if (
+                    self.datatype(field) == "string"
+                ):
+                    return op(text(field, column(field)), text(field, exp.Literal.string(value)))
+                # Looker's substring counts from 1, as BigQuery's SUBSTR, which reads 0 as 1.
+                case "=", (
+                    "call",
+                    "substring",
+                    [("field", field), ("number", 0 | 1), ("number", 1)],
+                ), ("string", char) if (  # fmt: skip
+                    self.datatype(field) == "string"
+                ):
+                    return exp.func("SUBSTR", column(field), 1, 1).eq(exp.Literal.string(char))
+                case "=", ("call", "extract_months", [("field", field)]), ("number", month) if (
+                    1 <= month <= 12
+                ):
+                    day = self.day(field, timezone, filtered=False)
+                    return exp.Extract(this=exp.var("MONTH"), expression=day).eq(month)
+                case "=", ("call", "trunc_months", [("field", field)]), _ if right == this_month:
+                    day = self.day(field, timezone, filtered=False)
+                    return _month(day).eq(current_month(field))
+                case _, ("field", field), _ if right == this_month:
+                    return op(moment(field), current_month(field))
+                # `diff_days(a, b)` counts the days from a to b, and Looker reads an unconverted
+                # day as its UTC midnight in the query's timezone, e.g. the evening before in
+                # America/Los_Angeles, and `now()` as the time there.
+                case _, ("call", "diff_days", [first, second]), ("number", number) if (
+                    first == now
+                ) != (second == now):
+                    start, end = (today() if n == now else utc_midnight(n) for n in (first, second))
+                    days = exp.DateDiff(this=end, expression=start, unit=exp.var("DAY"))
+                    return op(days, exp.Literal.number(number))
+                # Looker compares from midnight in the query's timezone, so only the day of a
+                # field it converts compares as it does.
+                case _, ("field", field), (
+                    "call",
+                    "date",
+                    [("number", y), ("number", m), ("number", d)],
+                ) if (  # fmt: skip
+                    self.converts(self.operand(field)[2])
+                ):
+                    try:
+                        day = date(y, m, d)
+                    except (ValueError, OverflowError):
+                        raise _Skip(_UNTRANSLATED) from None
+                    if not _is_zone(timezone) or not _regular_midnight(day, timezone):
+                        raise _Skip(_UNTRANSLATED)
+                    return op(moment(field), exp.cast(exp.Literal.string(str(day)), "DATE"))
+            raise _Skip(_UNTRANSLATED)
+
+        return condition(_parse_expression(source))
 
     def lookml_explore(self, catalog: str) -> dict[str, Any]:
         explore = {
@@ -1779,6 +2027,7 @@ class _Custom:
     one it merges, in the query's timezone. `shared` if another of the tile's fields has its name."""
 
     dashboard: Path
+    tile: dict[str, Any]
     query: dict[str, Any]
     field: dict[str, Any]
     timezone: str | None
@@ -1799,7 +2048,8 @@ def _custom_measures(documents: dict[Path, list[dict[str, Any]]]) -> Iterator[_C
                 for query, entry in entries:
                     if "measure" in entry and "based_on" in entry:
                         own = query.get("query_timezone") or zone
-                        yield _Custom(dashboard, query, entry, own, names[entry["measure"]] > 1)
+                        shared = names[entry["measure"]] > 1
+                        yield _Custom(dashboard, tile, query, entry, own, shared)
 
 
 def _field_names(view: dict[str, Any]) -> set[str]:
@@ -1840,7 +2090,172 @@ def _utc(day: date, timezone: str | None) -> exp.Expr:
 
 
 def _month(day: exp.Expr) -> exp.Expr:
-    return exp.func("DATE_TRUNC", day, exp.var("MONTH"), dialect=_BIGQUERY)
+    return _truncated(day, "MONTH")
+
+
+def _regular_midnight(day: date, timezone: str | None) -> bool:
+    """Whether `day` starts at a midnight its clocks neither skip nor repeat in `timezone`."""
+    midnight = datetime.combine(day, time(), ZoneInfo(timezone or "UTC"))
+    return midnight.utcoffset() == midnight.replace(fold=1).utcoffset()
+
+
+@functools.cache
+def _regular_midnights(timezone: str) -> bool:
+    """Whether every day from 1970 to 2100 starts at a regular midnight in `timezone`."""
+    first, last = date(1970, 1, 1).toordinal(), date(2100, 1, 1).toordinal()
+    return all(_regular_midnight(date.fromordinal(day), timezone) for day in range(first, last))
+
+
+def _truncated(day: exp.Expr, unit: str) -> exp.Expr:
+    """`day`'s period's first day, a week's a Monday's, e.g. `DATE_TRUNC(day, WEEK(MONDAY))`."""
+    period = exp.WeekStart(this=exp.var("MONDAY")) if unit == "WEEK" else exp.var(unit)
+    return exp.func("DATE_TRUNC", day, period, dialect=_BIGQUERY)
+
+
+def _parse_expression(source: str) -> tuple[Any, ...]:
+    """A Looker filter expression as a tree of tuples: `("or" | "and", [operands])`,
+    `("not", operand)`, a comparison, e.g. `(">=", left, right)`, `("call", name, [arguments])`,
+    `("field", "view.name")`, `("string", text)` or `("number", n)`. NOT binds tightest, then AND."""
+    tokens: list[tuple[str, Any]] = []
+    position = 0
+    while position < len(source):
+        token = _EXPRESSION_TOKEN.match(source, position)
+        if token is None:
+            raise _Skip(_UNTRANSLATED)
+        position = token.end()
+        match token.lastgroup, token[token.lastgroup or 0]:
+            case None, _:
+                pass
+            case "string", value if "\\" not in value:
+                tokens.append(("string", value[1:-1]))
+            case "number", value if len(value) <= 9:
+                tokens.append(("number", int(value)))
+            # Looker's logical operators are upper case, its functions any case.
+            case "name", value:
+                tokens.append(("name", value if value in ("AND", "OR", "NOT") else value.lower()))
+            case "symbol", value:
+                tokens.append(("symbol", "<>" if value == "!=" else value))
+            case "field", value:
+                tokens.append(("field", value))
+            case _:
+                raise _Skip(_UNTRANSLATED)
+    tokens.append(("end", None))
+    index = depth = 0
+
+    def take(*expected: tuple[str, Any]) -> tuple[str, Any] | None:
+        nonlocal index
+        if tokens[index] in expected:
+            index += 1
+            return tokens[index - 1]
+        return None
+
+    def either(kind: str, operand: Callable[[], tuple[Any, ...]]) -> tuple[Any, ...]:
+        operands = [operand()]
+        while take(("name", kind.upper())):
+            operands.append(operand())
+        return (kind, operands) if len(operands) > 1 else operands[0]
+
+    def disjunction() -> tuple[Any, ...]:
+        return either("or", lambda: either("and", negation))
+
+    def negation() -> tuple[Any, ...]:
+        nonlocal depth
+        negations = 0
+        while take(("name", "NOT")):
+            negations += 1
+        # NOTs nest like parentheses, so they share the limit.
+        if depth + negations > 50:
+            raise _Skip(_UNTRANSLATED)
+        depth += negations
+        node = comparison()
+        depth -= negations
+        for _ in range(negations):
+            node = ("not", node)
+        return node
+
+    def comparison() -> tuple[Any, ...]:
+        left = operand()
+        if symbol := take(*(("symbol", op) for op in _COMPARISONS)):
+            return (symbol[1], left, operand())
+        return left
+
+    def operand() -> tuple[Any, ...]:
+        nonlocal depth
+        # Deeper nesting than any real expression's would exhaust the recursion limit.
+        if depth == 50:
+            raise _Skip(_UNTRANSLATED)
+        depth += 1
+        node = term()
+        depth -= 1
+        return node
+
+    def term() -> tuple[Any, ...]:
+        nonlocal index
+        kind, value = tokens[index]
+        index += 1
+        if (kind, value) == ("symbol", "("):
+            node = disjunction()
+        elif kind == "name" and value not in ("AND", "OR", "NOT") and take(("symbol", "(")):
+            if take(("symbol", ")")):
+                return ("call", value, [])
+            arguments = [disjunction()]
+            while take(("symbol", ",")):
+                arguments.append(disjunction())
+            if not take(("symbol", ")")):
+                raise _Skip(_UNTRANSLATED)
+            return ("call", value, arguments)
+        elif kind in ("field", "string", "number"):
+            return (kind, value)
+        else:
+            raise _Skip(_UNTRANSLATED)
+        if not take(("symbol", ")")):
+            raise _Skip(_UNTRANSLATED)
+        return node
+
+    tree = disjunction()
+    if tokens[index][0] != "end":
+        raise _Skip(_UNTRANSLATED)
+    return tree
+
+
+def _tile_names(tile: dict[str, Any]) -> set[str]:
+    """The names a tile's queries, its own and those it merges, give their fields, e.g. `v.y`."""
+    queries = [tile, *tile.get("merged_queries", [])]
+    return {
+        *(f for q in queries for f in q.get("fields") or []),
+        *(
+            e.get("measure") or e.get("dimension") or e.get("table_calculation")
+            for q in queries
+            for e in q.get("dynamic_fields") or []
+        ),
+    }
+
+
+def _pivots(tile: dict[str, Any]) -> bool:
+    """Whether one of a tile's queries pivots, so its columns name their pivot's values."""
+    return any(q.get("pivots") for q in [tile, *tile.get("merged_queries", [])])
+
+
+def _column_fields(column: str, names: set[str]) -> list[str]:
+    """The names a pivoted column, which names its pivot's value before its field, e.g.
+    `2026-01_x`, may end in."""
+    return [name for name in names if column.endswith(f"_{name}")]
+
+
+def _ambiguous_columns(node: dict[str, Any]) -> set[str]:
+    """The names a pivoted tile's or query's columns may each name more than one of, e.g. `x` and
+    `y_x` for `EU_y_x`, or `eu_x` and `x` for `eu_x`."""
+    if not _pivots(node):
+        return set()
+    names, ambiguous = _tile_names(node), set[str]()
+    for column in node.get("column_order") or []:
+        if isinstance(column, str):
+            readings = set(_column_fields(column, names))
+            if column in names:
+                readings.add(column)
+            if len(readings) > 1:
+                ambiguous |= readings
+    return ambiguous
 
 
 def _rename(node: dict[str, Any], renames: dict[str, str], source: dict[str, str]) -> None:
@@ -1853,8 +2268,28 @@ def _rename(node: dict[str, Any], renames: dict[str, str], source: dict[str, str
             return {field(key, renames): item for key, item in value.items()}
         if isinstance(value, list):
             return [field(item, renames) for item in value]
-        name, space, rest = str(value).partition(" ")
-        return f"{renames.get(name, name)}{space}{rest}" if isinstance(value, str) else value
+        if not isinstance(value, str):
+            return value
+        # A pivoted series names its pivot's value before the field, e.g. `EU - x`.
+        pivot, dash, last = value.rpartition(" - ")
+        if dash:
+            return f"{pivot}{dash}{renames.get(last, last)}"
+        name, space, rest = value.partition(" ")
+        return f"{renames.get(name, name)}{space}{rest}"
+
+    # A pivoted column's field is the one name of the tile it ends in; one that ends in two, e.g.
+    # `x` and `v.y_x`, stays as it is.
+    known, pivots = {*renames, *_tile_names(node)}, _pivots(node)
+
+    def column(value: Any) -> Any:
+        if isinstance(value, list):
+            return [column(item) for item in value]
+        if not isinstance(value, str) or value in known or not pivots:
+            return field(value)
+        ends = _column_fields(value, known)
+        if len(ends) == 1 and ends[0] in renames:
+            return f"{value.removesuffix(ends[0])}{renames[ends[0]]}"
+        return value
 
     def expression(value: Any) -> Any:
         rename = lambda m: f"${{{renames[m[1]]}{m[2] or ''}}}" if m[1] in renames else m[0]  # noqa: E731
@@ -1862,7 +2297,12 @@ def _rename(node: dict[str, Any], renames: dict[str, str], source: dict[str, str
 
     def walk(value: Any, path: Sequence[str], rename: Callable[..., Any]) -> None:
         for item in value if isinstance(value, list) else [value]:
-            for key in fnmatch.filter(item, path[0]) if isinstance(item, dict) else []:
+            if not isinstance(item, dict):
+                continue
+            for key in item:
+                # A pivot's value may be a number, e.g. `2025`.
+                if not fnmatch.fnmatchcase(str(key), path[0]):
+                    continue
                 if path[1:]:
                     walk(item[key], path[1:], rename)
                 else:
@@ -1870,9 +2310,12 @@ def _rename(node: dict[str, Any], renames: dict[str, str], source: dict[str, str
 
     for path in _FIELD_PATHS.split():
         walk(node, path.split("."), field)
+    walk(node, ["column_order"], column)
     walk(node, ["join_fields", "source_field_name"], lambda value: field(value, source))
     for path in ("dynamic_fields", "query_fields.table_calculations"):
         walk(node, [*path.split("."), "expression"], expression)
+    walk(node, ["filter_expression"], expression)
+    walk(node, ["dynamic_fields", "filter_expression"], expression)
 
 
 class _DashboardDumper(yaml.SafeDumper):
@@ -2779,6 +3222,7 @@ def _convert(
             functions=functions,
             native=native,
             crossing=crossing,
+            week_start_day=parsed.get("week_start_day", "monday"),
         )
         # Converting every field first, so field lists can drop the skipped ones.
         # Explores share views, so a view's skips would otherwise repeat.
@@ -2895,27 +3339,59 @@ def _convert(
         for join in lookml_explore["joins"]:
             if copy_name := copies.get((lookml_explore["name"], join["name"])):
                 join["from"] = copy_name
-    # A custom measure becomes its view's measure, which its query reads, unless the view has a
-    # field of its name, e.g. a dimension group's `month_month`, or another measure of it.
+    # A custom measure becomes its view's measure, which its query reads. One named like a field
+    # of the view, e.g. a dimension group's `month_month`, or like a custom measure another
+    # dashboard defines differently, takes its dashboard's id, e.g. `count_2299` on
+    # `2299.dashboard.yaml`. One its own dashboard defines differently takes its tile's name too,
+    # e.g. `count_2299_new_logos` on tile `New Logos`, so editing another tile keeps its name.
     reserved: dict[str, set[str]] = {}
     promoted: dict[tuple[str, str], tuple[dict[str, Any], str, set[str]]] = {}
     renames: dict[int, dict[str, str]] = {}
-    for custom, explore, view, measure, reuses in generated:
-        target, name = copies.get((explore, view), view), measure["name"]
-        names = reserved.setdefault(target, _field_names(lookml_views[target]))
-        if name in names:
-            # Where its tile shows both, or filters both differently, reading one
-            # field would drop a column or a filter.
-            native = f"{view}.{name}"
-            fields, filters = custom.query.get("fields") or [], custom.query.get("filters") or {}
-            if (
-                not reuses
-                or {name, native} <= set(fields)
-                or (name in filters and native in filters and filters[name] != filters[native])
-            ):
-                skip(custom, "custom measure named like another field")
-                continue
-        else:
+    definitions: dict[tuple[str, str], list[tuple[Path, dict[str, Any]]]] = {}
+    ambiguous: dict[int, set[str]] = {}
+    for custom, explore, view, measure, _ in generated:
+        key = (copies.get((explore, view), view), measure["name"])
+        definitions.setdefault(key, []).append((custom.dashboard, measure))
+        for node in (custom.tile, custom.query):
+            if id(node) not in ambiguous:
+                ambiguous[id(node)] = _ambiguous_columns(node)
+    for custom, explore, view, converted, reuses in generated:
+        # A column that may name it or another field can't take its new name.
+        if custom.field["measure"] in ambiguous[id(custom.tile)] | ambiguous[id(custom.query)]:
+            skip(custom, "custom measure in a pivoted column it can't rename")
+            continue
+        measure, target, name = converted, copies.get((explore, view), view), converted["name"]
+        if target not in reserved:
+            reserved[target] = _field_names(lookml_views[target])
+        names = reserved[target]
+        # It reads its view's measure of its name unless its tile shows both, or filters both
+        # differently, where reading one field would drop a column or a filter.
+        native = f"{view}.{name}"
+        fields, filters = custom.query.get("fields") or [], custom.query.get("filters") or {}
+        if name not in names or not (
+            reuses
+            and not {name, native} <= set(fields)
+            and not (name in filters and native in filters and filters[name] != filters[native])
+        ):
+            conflicting_dashboards = {d for d, o in definitions[(target, name)] if o != measure}
+            if name in names or conflicting_dashboards:
+                # Its label stays its tile's column title.
+                dashboard_id = custom.dashboard.name.partition(".")[0]
+                name = f"{name}_{dashboard_id}"
+                if custom.dashboard in conflicting_dashboards:
+                    element = re.sub(
+                        r"[^a-z0-9]+", "_", str(custom.tile.get("name") or "").lower()
+                    ).strip("_")
+                    name = f"{name}_{element}" if element else ""
+                if (
+                    not re.fullmatch(r"[a-z0-9_]+", dashboard_id)
+                    or not name
+                    or not custom.field.get("label")
+                    or name in names
+                ):
+                    skip(custom, "custom measure named like another field")
+                    continue
+                measure = {**measure, "name": name}
             same, _, origins = promoted.setdefault((target, name), (measure, view, set()))
             if same != measure:
                 skip(custom, "custom measure named like another field")
@@ -2923,7 +3399,7 @@ def _convert(
             if not origins:
                 lookml_views[target].setdefault("measures", []).append(measure)
             origins.add(explore)
-        renames.setdefault(id(custom.query), {})[name] = f"{view}.{name}"
+        renames.setdefault(id(custom.query), {})[custom.field["measure"]] = f"{view}.{name}"
         custom.query["dynamic_fields"].remove(custom.field)
         if not custom.query["dynamic_fields"]:
             del custom.query["dynamic_fields"]

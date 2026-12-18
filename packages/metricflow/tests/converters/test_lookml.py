@@ -20,7 +20,14 @@ from metricflow_sql import __version__
 from metricflow_sql.compiler.catalog.cluster import Cluster
 from metricflow_sql.compiler.catalog.semantic import SemanticCatalog
 from metricflow_sql.compiler.compiler import Compiler
-from metricflow_sql.converters.lookml import Conversion, convert, dbt_yaml, write_dbt_yaml
+from metricflow_sql.converters.lookml import (
+    Conversion,
+    _regular_midnight,
+    _regular_midnights,
+    convert,
+    dbt_yaml,
+    write_dbt_yaml,
+)
 from metricflow_sql.registry.operation import Batch, Insert
 from metricflow_sql.schemas.bundle import Bundle, load_bundle
 from metricflow_sql.schemas.load import Fragment, Loader
@@ -3027,8 +3034,23 @@ _INNER = (
 )
 _RAW = ("account_facts.view.lkml", "dimension_group: onboarded {", "dimension: onboarded_raw { type: date }\n  dimension_group: onboarded {")  # fmt: skip
 _ONBOARDED = {"account_facts.onboarded_date": "2025/02/01 to 2025/04/01"}
+_WEEKS = ("account_facts.view.lkml", "timeframes: [date]", "timeframes: [date, week]")
+_SHADOWED = ("account_facts.view.lkml", "dimension_group: onboarded {", "dimension: onboarded_date { type: date sql: ${TABLE}.other_at ;; }\n  dimension_group: onboarded {")  # fmt: skip
+_ONLY_WEEKS = ("account_facts.view.lkml", "timeframes: [date]", "timeframes: [week]")
+_MIDNIGHT = (
+    "DATE(CAST(DATE(accounts.account_facts.onboarded_raw) AS TIMESTAMP WITH TIME ZONE), '{zone}')"
+)
 _MONTHS = "extract_months(${revenue.month_month}) = 4 # Q2\nOR trunc_months(${revenue.month_month}) = trunc_months(now())"
 _ITS = "custom measure filter expression it can't translate"
+_SUNDAY = ("shop.model.lkml", "case_sensitive: no", "case_sensitive: no\nweek_start_day: sunday")
+_CONVERTED = "DATE(accounts.account_facts.onboarded_raw)"
+_CALENDAR_CONVERTS = ("revenue.view.lkml", "type: date\n    convert_tz: no", "type: date")
+_REQUIRED = ("revenue.view.lkml", "sql: ${annual_revenue} / NULLIF(${free_customers}, 0) ;;", "sql: ${annual_revenue} / NULLIF(${free_customers}, 0) ;;\n    required_fields: [account_id]")  # fmt: skip
+_REQUIRES_SKIPPED = (*_REQUIRED[:2], _REQUIRED[2].replace("account_id", "owner_label"))
+_REQUIRES_TIMEFRAME = (*_REQUIRED[:2], _REQUIRED[2].replace("account_id", "month_month"))
+_NUMBER = "revenue.arr_per_free_customer"
+_UNSTRUNG = ("revenue.view.lkml", 'filters: [revenue.is_cbp: "no", tier: "Free_%"]', 'filters: [revenue.is_cbp: "no"]')  # fmt: skip
+_UNREQUIRED = "custom measure on a measure whose required fields are skipped"
 _NAMED = "custom measure named like another field"
 _UNHELD = "custom measure filter on a value LookML's SQL can't hold"
 _ZONE = "custom measure filter on a time in another timezone"
@@ -3046,13 +3068,55 @@ _CUSTOM_CASES = [
     ({"filters": {"revenue.days_since_onboarded": 0}}, {}, None, "revenue.days_since_onboarded = 0"),
     ({"filters": _ONBOARDED}, {}, _LA, "DATE(accounts.account_facts.onboarded_raw) >= CAST('2025-02-01' AS DATE) AND DATE(accounts.account_facts.onboarded_raw) < CAST('2025-04-01' AS DATE)"),
     ({"filter_expression": 'substring(${revenue.tier},0,1) = "P" #Pro\nOR substring(${revenue.tier},1,1) = "E"'}, {}, None, "SUBSTR(revenue.tier, 1, 1) = 'P' OR SUBSTR(revenue.tier, 1, 1) = 'E'"),
-    ({"filter_expression": _MONTHS}, {}, None, "EXTRACT(MONTH FROM DATE(revenue.month_raw)) = 4 OR DATE_TRUNC('MONTH', DATE(revenue.month_raw)) = DATE_TRUNC('MONTH', CURRENT_DATE('America/Los_Angeles'))"),
+    ({"filter_expression": _MONTHS}, {}, None, "EXTRACT(MONTH FROM DATE(revenue.month_raw)) = 4 OR DATE_TRUNC('MONTH', DATE(revenue.month_raw)) = DATE_TRUNC('MONTH', CURRENT_DATE('UTC'))"),
     ({"filters": _ONBOARDED}, {}, None, "accounts.account_facts.onboarded_raw >= CAST('2025-02-01 08:00:00' AS TIMESTAMP) AND accounts.account_facts.onboarded_raw < CAST('2025-04-01 07:00:00' AS TIMESTAMP)"),
     ({"filters": _ONBOARDED}, {"query_timezone": "user_timezone"}, None, _ZONE),
     ({"filters": _ONBOARDED}, {"query_timezone": "UTC"}, _LA, _ZONE),
     ({"filters": _ONBOARDED}, {}, _RAW, "custom measure filter on a time named like another field"),
     ({"filter_expression": _MONTHS}, {"query_timezone": "user_timezone"}, None, _ITS),
     ({"filter_expression": "extract_months(${revenue.month_year}) = 4"}, {}, None, "custom measure on a field it can't read"),
+    ({"filters": {"account_facts.onboarded_date": "this week"}}, {}, _LA, f"DATE_TRUNC('WEEK', {_CONVERTED}) = DATE_TRUNC('WEEK', CURRENT_DATE('America/Los_Angeles'))"),
+    ({"filters": {"revenue.month_month": "last month"}}, {}, None, "DATE_TRUNC('MONTH', DATE(revenue.month_raw)) = DATE_ADD('MONTH', -1, DATE_TRUNC('MONTH', CURRENT_DATE('America/Los_Angeles')))"),
+    ({"filters": {"revenue.month_month": "1 month ago for 1 month"}}, {}, None, "DATE_TRUNC('MONTH', DATE(revenue.month_raw)) = DATE_ADD('MONTH', -1, DATE_TRUNC('MONTH', CURRENT_DATE('America/Los_Angeles')))"),
+    ({"filters": {"account_facts.onboarded_week": "this week"}}, {}, [_LA, _WEEKS], f"DATE_TRUNC('WEEK', {_CONVERTED}) = DATE_TRUNC('WEEK', CURRENT_DATE('America/Los_Angeles'))"),
+    ({"filter_expression": "extract_months(${account_facts.onboarded_week}) = 4"}, {}, [_LA, _WEEKS], "custom measure filter on a time it can't read"),
+    ({"filter_expression": "diff_days(now(), ${account_facts.onboarded_date}) < 0"}, {}, None, f"DATE_DIFF('DAY', CURRENT_DATE('America/Los_Angeles'), {_MIDNIGHT.format(zone='America/Los_Angeles')}) < 0"),
+    ({"filter_expression": "diff_days(${account_facts.onboarded_date}, now()) < 10"}, {"query_timezone": "Europe/Athens"}, None, f"DATE_DIFF('DAY', {_MIDNIGHT.format(zone='Europe/Athens')}, CURRENT_DATE('Europe/Athens')) < 10"),
+    ({"filters": {"account_facts.onboarded_week": "this week"}}, {}, [_LA, _ONLY_WEEKS, _SHADOWED], "custom measure filter on a date it can't translate"),
+    ({"filter_expression": "diff_days(${account_facts.onboarded_date}, now()) < 10"}, {}, _LA, _ITS),
+    ({"filter_expression": "diff_days(now(), now()) < 10"}, {}, None, _ITS),
+    ({"filters": {"revenue.month_month": "this month"}}, {"query_timezone": "user_timezone"}, None, "custom measure filter on a date it can't translate"),
+    ({"filters": {"revenue.month_month": "this week"}}, {}, _SUNDAY, "custom measure filter on a date it can't translate"),
+    ({"filters": {"account_facts.onboarded_date": "null,after 2025/02/01"}}, {}, _LA, f"{_CONVERTED} IS NULL OR {_CONVERTED} >= CAST('2025-02-01' AS DATE)"),
+    ({"filters": {"account_facts.onboarded_date": "before 2025/04/01"}}, {}, None, "accounts.account_facts.onboarded_raw < CAST('2025-04-01 07:00:00' AS TIMESTAMP)"),
+    ({"filters": {"revenue.tier": "Pro,NULL"}}, {}, None, "UPPER(revenue.tier) = UPPER('Pro') OR revenue.tier IS NULL"),
+    ({"filter_expression": 'NOT ${revenue.is_cbp} AND (${revenue.tier} = "Pro" OR ${revenue.tier} != "Free")'}, {}, None, "NOT revenue.is_cbp AND (UPPER(revenue.tier) = UPPER('Pro') OR UPPER(revenue.tier) <> UPPER('Free'))"),
+    ({"filter_expression": 'contains(${revenue.tier}, "pro") OR contains(coalesce(${revenue.tier}, ""), "x")'}, {}, None, "UPPER(revenue.tier) LIKE UPPER('%pro%') OR COALESCE(revenue.tier, '') LIKE '%x%'"),
+    ({"filter_expression": "${account_facts.onboarded_date} >= date(2025,02,01)"}, {}, _LA, f"{_CONVERTED} >= CAST('2025-02-01' AS DATE)"),
+    ({"filter_expression": "${revenue.month_month} < trunc_months(now())"}, {}, None, "DATE_TRUNC('MONTH', DATE(revenue.month_raw)) < DATE_TRUNC('MONTH', CURRENT_DATE('UTC'))"),
+    ({"filter_expression": "${account_facts.onboarded_date} >= date(2025,02,01)"}, {}, None, _ITS),
+    ({"filter_expression": "${account_facts.onboarded_date} >= date(2025,02,30)"}, {}, _LA, _ITS),
+    ({"filter_expression": 'contains(${revenue.tier}, "5%")'}, {}, None, _ITS),
+    ({"filter_expression": '${revenue.tier} > "Pro"'}, {}, None, _ITS),
+    ({"filter_expression": "${revenue.is_cbp} AND"}, {}, None, _ITS),
+    ({"filters": {"revenue.tier": "-Pro,-NULL"}}, {}, None, "custom measure filter on a string it can't translate"),
+    ({"filters": {"revenue.tier": '-"NULL"'}}, {}, _SENSITIVE, "NOT revenue.tier = 'NULL' OR revenue.tier IS NULL"),
+    ({"filters": {"revenue.tier": "-null value"}}, {}, _SENSITIVE, "NOT revenue.tier = 'null value' OR revenue.tier IS NULL"),
+    ({"based_on": _NUMBER, "filters": {"revenue.tier": "Pro"}}, {}, None, "custom measure on a measure Looker doesn't aggregate"),
+    ({"based_on": _NUMBER}, {}, [_REQUIRES_SKIPPED, _UNSTRUNG], _UNREQUIRED),
+    ({"based_on": _NUMBER}, {}, [_REQUIRES_TIMEFRAME, _UNSTRUNG], _UNREQUIRED),
+    ({"based_on": _NUMBER, "type": "average"}, {}, None, "custom measure on a number reading a measure that filters a string"),
+    ({"filters": {"account_facts.onboarded_date": "before 0001/01/01"}}, {"query_timezone": "Asia/Tokyo"}, None, "custom measure filter on a date it can't translate"),
+    ({"filters": {"account_facts.onboarded_date": "before 2025/02/30"}}, {}, _LA, "custom measure filter on a date it can't translate"),
+    ({"filter_expression": '${revenue.tier} = "a;;b"'}, {}, None, _UNHELD),
+    ({"filter_expression": "not ${revenue.is_cbp}"}, {}, None, _ITS),
+    ({"filter_expression": "(" * 200 + "${revenue.is_cbp}" + ")" * 200}, {}, None, _ITS),
+    ({"filter_expression": "NOT " * 1500 + "${revenue.is_cbp}"}, {}, None, _ITS),
+    ({"filter_expression": "(NOT " * 24 + "NOT " * 49 + "${revenue.is_cbp}" + ")" * 24}, {}, None, _ITS),
+    ({"filter_expression": "${account_facts.onboarded_date} >= date(" + "9" * 4301 + ",7,15)"}, {}, _LA, _ITS),
+    ({"filter_expression": "${account_facts.onboarded_date} >= date(999999999999,7,15)"}, {}, _LA, _ITS),
+    ({"filter_expression": "${account_facts.onboarded_date} >= date(2020,7,15)"}, {"query_timezone": "user_timezone"}, _LA, _ITS),
+    ({"filter_expression": "${revenue.calendar_month} < trunc_months(now())"}, {}, _CALENDAR_CONVERTS, "custom measure filter on a time it can't read"),
     ({"filters": {"revenue.tier": "Pro%,-Free"}}, {}, None, "custom measure filter on a string it can't translate"),
     ({"filters": {"revenue.tier": "-%pro%"}}, {}, None, "custom measure filter on a string it can't translate"),
     ({"filters": {"revenue.tier": "%;;%"}}, {}, None, _UNHELD),
@@ -3066,7 +3130,6 @@ _CUSTOM_CASES = [
     ({"type": "sum_distinct", "based_on": "revenue.free_customers"}, {}, None, "custom measure of another type than its measure's"),
     ({"filter_expression": "substring(${revenue.tier},0,1) = 6"}, {}, None, _ITS),
     ({"filter_expression": 'substring(__looker_field_2,0,1) = "6"'}, {}, None, _ITS),
-    ({"filter_expression": '${revenue.tier} = "Pro"'}, {}, None, _ITS),
     ({}, {}, _GRANTED, "custom measure in a model with access grants"),
     ({}, {}, _LISTED, "custom measure on a view whose fields the explore lists"),
     ({"measure": "tier"}, {}, None, _NAMED),
@@ -3081,7 +3144,8 @@ _CUSTOM_CASES = [
 def test_custom_measure_converts_only_where_looker_filters_as_its_metric_does(
     tmp_path: Path, custom: dict[str, Any], tile: dict[str, Any], patch: Any, expected: str
 ) -> None:
-    conversion, tile = _custom_conversion(tmp_path, {"dynamic_fields": [custom], **tile}, patch)
+    patches = patch if isinstance(patch, list) else [patch]
+    conversion, tile = _custom_conversion(tmp_path, {"dynamic_fields": [custom], **tile}, *patches)
     (revenue,) = lkml.load(conversion.lookml["revenue.view.lkml"])["views"]
     model = lkml.load(conversion.lookml["sandbox.model.lkml"])
     explores = model["explores"]
@@ -3105,6 +3169,313 @@ def test_custom_measure_converts_only_where_looker_filters_as_its_metric_does(
     assert "dynamic_fields" not in tile
     # Another explore sharing the view reads its relationships from its own base, so hides it.
     assert [e.get("fields") for e in explores] == [None, ["ALL_FIELDS*", "-revenue.x"]]
+
+
+_EU = {"based_on": "revenue.annual_revenue", "measure": "x", "type": "sum", "filters": {"accounts.region": "EU"}}  # fmt: skip
+
+
+# Looker joins the view its filter reads only for a query that uses it, and the inner join then
+# drops the query's other rows too, unless the query's own fields or filters join that view.
+@pytest.mark.parametrize(
+    ("tile", "converts"),
+    [
+        ({"fields": ["revenue.annual_revenue"]}, True),
+        ({"fields": ["x", "accounts.region"]}, True),
+        ({"fields": ["x"], "filters": {"accounts.region": "EU"}}, True),
+        ({"fields": ["x"], "filters": {"accounts.region": ""}}, False),
+        ({"fields": ["x"]}, False),
+        ({"fields": ["revenue.annual_revenue"], "filters": {"x": ">0"}}, False),
+        ({"fields": ["revenue.annual_revenue"], "filter_expression": "${x} > 0"}, False),
+        (
+            {
+                "fields": ["revenue.annual_revenue", "t"],
+                "dynamic_fields": [_EU, {"table_calculation": "t", "expression": "${x} * 2"}],
+            },
+            False,
+        ),
+    ],
+)
+def test_custom_measure_through_an_inner_join_converts_where_its_query_joins_it_anyway(
+    tmp_path: Path, tile: dict[str, Any], converts: bool
+) -> None:
+    tile = {"dynamic_fields": [_EU], **tile}
+    conversion, converted = _custom_conversion(tmp_path, tile, _INNER)
+    (revenue,) = lkml.load(conversion.lookml["revenue.view.lkml"])["views"]
+    names = [measure["name"] for measure in revenue["measures"]]
+    reason = "custom measure filter on a join that drops rows"
+    assert ("x" in names, reason in conversion.skipped) == (converts, not converts)
+    if converts:
+        expected = [f"revenue.{f}" if f == "x" else f for f in tile["fields"]]
+        assert converted["fields"] == expected
+
+
+def test_converted_custom_measure_renames_its_pivoted_series_and_expressions(
+    tmp_path: Path,
+) -> None:
+    tile = {
+        "fields": ["x"],
+        "series_labels": {
+            "EU - x": "European",
+            "Outbound - AE - x": "AE",
+            "x": "X",
+            "x - revenue.annual_revenue": "Revenue in x",
+        },
+        "hidden_pivots": {
+            "EU": {"measure_names": ["x"]},
+            "x": {"is_entire_pivot_hidden": True},
+            2025: {"measure_names": ["x"]},
+        },
+        "pivots": ["revenue.tier"],
+        "column_order": ["x", "2026-01_x", "$$$_row_total_$$$_x", "2026-01_revenue.annual_revenue"],
+        "filter_expression": '# a ` or " in a comment\n${x} > 0 OR matches_filter(${revenue.tier}, `${x}`)',
+    }
+    _, converted = _custom_conversion(tmp_path, {"dynamic_fields": [{}], **tile})
+    assert converted["series_labels"] == {
+        "EU - revenue.x": "European",
+        "Outbound - AE - revenue.x": "AE",
+        "revenue.x": "X",
+        "x - revenue.annual_revenue": "Revenue in x",
+    }
+    assert converted["hidden_pivots"] == {
+        "EU": {"measure_names": ["revenue.x"]},
+        "x": {"is_entire_pivot_hidden": True},
+        2025: {"measure_names": ["revenue.x"]},
+    }
+    assert converted["column_order"] == [
+        "revenue.x",
+        "2026-01_revenue.x",
+        "$$$_row_total_$$$_revenue.x",
+        "2026-01_revenue.annual_revenue",
+    ]
+    expression = (
+        '# a ` or " in a comment\n${revenue.x} > 0 OR matches_filter(${revenue.tier}, `${x}`)'
+    )
+    assert converted["filter_expression"] == expression
+
+
+_ORDERED = ["EU_revenue.annual_revenue", "revenue.annual_revenue", "EU_revenue"]
+_NATIVE = ["revenue.annual_revenue"]
+_REVENUE = {"measure": "revenue", "based_on": "revenue.annual_revenue", "type": "sum"}
+
+
+@pytest.mark.parametrize(
+    ("tile", "skipped"),
+    [
+        # `EU_revenue.annual_revenue` ends in both `revenue` and `revenue.annual_revenue`.
+        (
+            {
+                "fields": ["revenue", *_NATIVE],
+                "dynamic_fields": [_REVENUE],
+                "pivots": ["revenue.tier"],
+                "column_order": _ORDERED,
+            },
+            ["revenue"],
+        ),
+        # A merged tile's columns name the fields of all its queries.
+        (
+            {
+                "fields": _NATIVE,
+                "pivots": ["revenue.tier"],
+                "column_order": _ORDERED,
+                "merged_queries": [
+                    {
+                        "model": "shop",
+                        "explore": "revenue",
+                        "fields": ["revenue"],
+                        "dynamic_fields": [_REVENUE],
+                    }
+                ],
+            },
+            ["revenue"],
+        ),
+        # `EU_y_x` ends in both `x` and `y_x`.
+        (
+            {
+                "fields": ["x", "y_x"],
+                "dynamic_fields": [{}, {**_REVENUE, "measure": "y_x"}],
+                "pivots": ["revenue.tier"],
+                "column_order": ["EU_y_x", "EU_x"],
+            },
+            ["x", "y_x"],
+        ),
+        # `eu_x` is the tile's unselected `eu_x` or its `x` pivoted on `eu`.
+        (
+            {
+                "fields": ["x"],
+                "dynamic_fields": [{}, {**_REVENUE, "measure": "eu_x", "is_disabled": True}],
+                "pivots": ["revenue.tier"],
+                "column_order": ["eu_x"],
+            },
+            ["x"],
+        ),
+        (
+            {
+                "fields": ["x"],
+                "dynamic_fields": [{}, {**_REVENUE, "measure": "eu_x"}],
+                "pivots": ["revenue.tier"],
+                "column_order": ["eu_x"],
+            },
+            ["x", "eu_x"],
+        ),
+        # A merged query's own columns name its fields.
+        (
+            {
+                "fields": _NATIVE,
+                "merged_queries": [
+                    {
+                        "model": "shop",
+                        "explore": "revenue",
+                        "fields": ["z", "y_z"],
+                        "dynamic_fields": [
+                            {**_REVENUE, "measure": "z"},
+                            {**_REVENUE, "measure": "y_z"},
+                        ],
+                        "pivots": ["revenue.tier"],
+                        "column_order": ["EU_y_z", "EU_z"],
+                    }
+                ],
+            },
+            ["z", "y_z"],
+        ),
+    ],
+)
+def test_custom_measure_in_a_pivoted_column_another_name_ends_stays_skipped(
+    tmp_path: Path, tile: dict[str, Any], skipped: list[str]
+) -> None:
+    conversion, converted = _custom_conversion(tmp_path, tile)
+    for query, original in zip(
+        [converted, *converted.get("merged_queries", [])],
+        [tile, *tile.get("merged_queries", [])],
+        strict=True,
+    ):
+        assert query.get("column_order") == original.get("column_order")
+    assert conversion.skipped["custom measure in a pivoted column it can't rename"] == [
+        f"shop.dashboard.lookml: {name}" for name in skipped
+    ]
+
+
+def test_custom_measure_in_an_unpivoted_tiles_columns_converts(tmp_path: Path) -> None:
+    tile = {
+        "fields": ["x", "y_x"],
+        "dynamic_fields": [{}, {**_REVENUE, "measure": "y_x"}],
+        "column_order": ["y_x", "x"],
+    }
+    _, converted = _custom_conversion(tmp_path, tile)
+    assert converted["column_order"] == ["revenue.y_x", "revenue.x"]
+
+
+def _dashboards_conversion(
+    tmp_path: Path, dashboards: dict[str, list[dict[str, Any]]]
+) -> tuple[Conversion, dict[str, list[dict[str, Any]]]]:
+    """The shop model converted with each dashboard's tiles, each reading its custom measure on
+    `revenue.annual_revenue`, named by its `element` if it has one; and the converted tiles by
+    dashboard."""
+    shutil.copytree(MODEL.parent, tmp_path, dirs_exist_ok=True)
+    paths = []
+    for name, customs in dashboards.items():
+        tiles = [
+            {
+                **({"name": custom.pop("element")} if "element" in custom else {}),
+                "model": "shop",
+                "explore": "revenue",
+                "fields": [custom["measure"]],
+                "dynamic_fields": [
+                    {"based_on": "revenue.annual_revenue", "type": "sum", "label": "X", **custom}
+                ],
+            }
+            for custom in customs
+        ]
+        paths.append(tmp_path / name)
+        paths[-1].write_text(yaml.safe_dump([{"elements": tiles}]))
+    conversion = convert(
+        tmp_path / "shop.model.lkml",
+        ["revenue", "current_regions"],
+        user_attributes={"schema": "analytics"},
+        connection="metricflow",
+        model_name="sandbox",
+        timezone="America/Los_Angeles",
+        dashboards=tuple(paths),
+    )
+    converted = {
+        name: yaml.safe_load(conversion.lookml[name])[0]["elements"] for name in dashboards
+    }
+    return conversion, converted
+
+
+_PRO = {"measure": "x", "filters": {"revenue.tier": "Pro"}}
+_FREE = {"measure": "x", "filters": {"revenue.tier": "Free"}}
+
+
+def test_custom_measure_named_like_another_takes_its_dashboards_id(tmp_path: Path) -> None:
+    conversion, tiles = _dashboards_conversion(
+        tmp_path,
+        {
+            # Another dashboard defines `x` differently, so each takes its dashboard's id.
+            "1.dashboard.lookml": [_PRO, _PRO],
+            "2.dashboard.lookml": [_FREE],
+            # A field's name takes the id too, which a name that isn't one can't.
+            "3.dashboard.lookml": [{"measure": "tier"}],
+            "my-shop.dashboard.lookml": [{"measure": "tier"}],
+        },
+    )
+    (revenue,) = lkml.load(conversion.lookml["revenue.view.lkml"])["views"]
+    names = [measure["name"] for measure in revenue["measures"]]
+    assert {"x_1", "x_2", "tier_3"} <= set(names)
+    assert "x" not in names
+    assert [t["fields"] for t in tiles["1.dashboard.lookml"]] == [["revenue.x_1"]] * 2
+    assert tiles["3.dashboard.lookml"][0]["fields"] == ["revenue.tier_3"]
+    assert conversion.skipped[_NAMED] == ["my-shop.dashboard.lookml: tier"]
+
+
+def test_custom_measure_named_like_another_of_its_dashboard_takes_its_tiles_name(
+    tmp_path: Path,
+) -> None:
+    customs = [
+        {**_PRO, "element": "Pro ARR (FY27)"},
+        {**_FREE, "element": "Free ARR"},
+        {**_PRO, "element": "Pro ARR (FY28)"},
+        # A tile whose name spells no identifier, or that has none, stays skipped.
+        {**_FREE, "element": "€"},
+        _FREE,
+    ]
+    conversion, tiles = _dashboards_conversion(tmp_path, {"1.dashboard.lookml": customs})
+    (revenue,) = lkml.load(conversion.lookml["revenue.view.lkml"])["views"]
+    names = [m["name"] for m in revenue["measures"] if m["name"].startswith("x")]
+    assert names == ["x_1_pro_arr_fy27", "x_1_free_arr", "x_1_pro_arr_fy28"]
+    assert [t["fields"] for t in tiles["1.dashboard.lookml"]] == [
+        ["revenue.x_1_pro_arr_fy27"],
+        ["revenue.x_1_free_arr"],
+        ["revenue.x_1_pro_arr_fy28"],
+        ["x"],
+        ["x"],
+    ]
+    assert conversion.skipped[_NAMED] == ["1.dashboard.lookml: x"] * 2
+
+
+@pytest.mark.parametrize("custom_type", ["sum", "average", "count_distinct"])
+def test_custom_measure_on_a_number_is_that_measure_whatever_its_type(
+    tmp_path: Path, custom_type: str
+) -> None:
+    custom = {"based_on": "revenue.arr_per_free_customer", "type": custom_type, "label": "Target"}
+    conversion, tile = _custom_conversion(
+        tmp_path, {"dynamic_fields": [custom]}, _REQUIRED, _UNSTRUNG
+    )
+    (revenue,) = lkml.load(conversion.lookml["revenue.view.lkml"])["views"]
+    measure = {
+        "name": "x",
+        "label": "Target",
+        "type": "number",
+        "sql": "AGG(revenue.arr_per_free_customer)",
+        "required_fields": ["account_id"],
+    }
+    assert measure in revenue["measures"]
+    assert tile["fields"] == ["revenue.x"]
+
+
+def test_regular_midnights_leave_out_zones_whose_clocks_change_at_midnight() -> None:
+    assert _regular_midnights("America/Los_Angeles")
+    assert not _regular_midnights("America/Asuncion")
+    assert not _regular_midnight(date(2017, 10, 1), "America/Asuncion")
 
 
 _ROW_COUNTS = ("revenue.view.lkml", "measure: Revenue {", 'measure: row_count { type: count }\n  measure: cbp_rows { type: count filters: [is_cbp: "yes"] }\n  measure: pro_rows { type: count filters: [tier: "Pro"] }\n  measure: Revenue {')  # fmt: skip
@@ -3182,6 +3553,15 @@ def test_custom_measure_reads_the_measure_of_its_name_only_where_it_counts_the_s
         assert measure == {"type": "number", "sql": f"AGG(revenue.{name})", "name": name}
     if reads:
         assert (tile["fields"], "dynamic_fields" in tile) == ([f"revenue.{name}"], False)
+        assert _NAMED not in conversion.skipped
+    elif custom.get("label"):
+        # It takes its dashboard's name, keeping its label as its column title.
+        renamed = f"{name}_shop"
+        assert {"name": renamed, "label": custom["label"]}.items() <= next(
+            m for m in revenue["measures"] if m["name"] == renamed
+        ).items()
+        assert f"revenue.{renamed}" in tile["fields"]
+        assert "dynamic_fields" not in tile
         assert _NAMED not in conversion.skipped
     else:
         assert (tile["fields"], tile["dynamic_fields"]) == (fields, [custom])
