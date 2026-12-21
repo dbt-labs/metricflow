@@ -1,0 +1,72 @@
+name: Import PR (v2)
+
+# Everything outside .github/ on v2 is published from our development repository by Copybara, so a PR to v2 is
+# reviewed and merged there: this asks it to import the PR (its metricflow-copybara-import.yml), which opens a
+# PR there and, once that closes, comments here and closes this one. A change merged there reaches v2 with the
+# next sync.
+#
+# It's on main, the default branch, because pull_request_target runs the default branch's workflow, whatever
+# the PR's base. It only acts on PRs to v2. The same file is on v2.
+#
+# A fork's PR is imported only once a maintainer adds the `ci:approve-public-fork-ci` label, after reading it:
+# its code then runs in that repository's CI. Each push to it removes the label, so each push is approved.
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, labeled, ready_for_review]
+    branches: [v2]
+    paths-ignore:
+      - ".github/**"
+
+concurrency:
+  group: import-pr-${{ github.event.number }}
+  cancel-in-progress: ${{ github.event.action == 'synchronize' }}
+
+# Never checks out or runs the PR's code.
+permissions: {}
+
+env:
+  APPROVAL: ci:approve-public-fork-ci
+
+jobs:
+  import:
+    if: >-
+      !github.event.pull_request.draft
+      && (github.event.action != 'labeled' || github.event.label.name == 'ci:approve-public-fork-ci')
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Require approval of a fork's PR
+        id: approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+          ACTION: ${{ github.event.action }}
+          LABELED: ${{ contains(github.event.pull_request.labels.*.name, 'ci:approve-public-fork-ci') }}
+          PR: ${{ github.event.number }}
+        run: |
+          if [ "$FORK" != "true" ]; then
+            echo "approved=true" >> "$GITHUB_OUTPUT"
+          elif [ "$ACTION" = "synchronize" ] || [ "$ACTION" = "reopened" ]; then
+            # New code: approve it again.
+            if [ "$LABELED" = "true" ]; then
+              gh pr edit "$PR" --repo "$GITHUB_REPOSITORY" --remove-label "$APPROVAL"
+            fi
+            echo "approved=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "approved=$LABELED" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Ask for approval
+        if: steps.approval.outputs.approved != 'true'
+        run: echo "::notice::A maintainer adds the '$APPROVAL' label to import this PR."
+      - name: Import
+        if: steps.approval.outputs.approved == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.METRICFLOW_COPYBARA_TOKEN }}
+          # The development repository, a repository variable.
+          REPOSITORY: ${{ vars.COPYBARA_IMPORT_REPOSITORY }}
+          PR: ${{ github.event.number }}
+        run: |
+          [ -n "$REPOSITORY" ] || { echo "::error::COPYBARA_IMPORT_REPOSITORY is not set"; exit 1; }
+          gh api "repos/$REPOSITORY/dispatches" -f event_type=metricflow-pr -F "client_payload[pr]=$PR"
