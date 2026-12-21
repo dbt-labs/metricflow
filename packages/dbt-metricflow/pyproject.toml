@@ -68,6 +68,11 @@ dev = [
     "types-pyyaml>=6.0",
 ]
 
+[tool.uv]
+# trino, which metricflow-testing uses, falls back to the standard json module without orjson, which has
+# unpatched vulnerabilities.
+exclude-dependencies = ["orjson"]
+
 [tool.uv.dependency-groups]
 dev = { requires-python = ">=3.12" }
 
