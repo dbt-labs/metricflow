@@ -2989,6 +2989,19 @@ class ExpandDatasetsRule:
         catalog of the source that reads them, with the entity's permissions in place of theirs
         if it has any, as when a relationship reads it.
         """
+        missing = [
+            name
+            for name, parameter in dataset.parameters.items()
+            if parameter.default is None and resolve_name(name.name, arguments) is None
+        ]
+        if missing:
+            name = dataset.name.sql(ctx.dialect)
+            listed = ", ".join(parameter.name for parameter in missing)
+            passed = ", ".join(f"{parameter.name} => ..." for parameter in missing)
+            raise ValueError(
+                f"Missing argument {listed} of {name}, which has no default: pass it, e.g. "
+                f"{dataset.name.name}({passed})"
+            )
         source: exp.Expr
         if isinstance(dataset, EntityDatasetAdapter):
             rows = dataset.from_(arguments)

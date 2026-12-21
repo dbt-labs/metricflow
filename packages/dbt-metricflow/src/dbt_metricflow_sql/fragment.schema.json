@@ -1336,8 +1336,7 @@
               "type": "null"
             }
           ],
-          "default": null,
-          "description": "A constant used when a query passes nothing; NULL when absent."
+          "description": "A constant used when a query passes nothing, e.g. NULL. Without one, every query of the dataset must pass the parameter."
         },
         "meta": {
           "default": {},

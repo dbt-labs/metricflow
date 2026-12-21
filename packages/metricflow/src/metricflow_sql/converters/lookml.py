@@ -1069,13 +1069,14 @@ class _Converter:
         for match in _QUERY_FLAG.finditer(lookml):
             parameters[_flag(match)] = (
                 f"{{% if {match[0]} %}}TRUE{{% else %}}NULL{{% endif %}}",
-                {"datatype": "BOOL"},
+                {"datatype": "BOOL", "default": None},
             )
         # Looker renders a filter's Liquid itself, see `filter_sql`.
         for match in _PARAMETER_VALUE.finditer(json.dumps(_without(self.views[view], "filters"))):
             target, name, value = match[1] or view, match[2], match[3]
             condition = f"{target}.{name}._parameter_value == '{value}'"
-            flag: dict[str, Any] = {"datatype": "BOOL"}
+            # Other clients leave it out, which is NULL, as Looker's is when false.
+            flag: dict[str, Any] = {"datatype": "BOOL", "default": None}
             # Clients other than Looker leave it out, so it's TRUE for the parameter's default.
             # Looker quotes a string parameter's value, e.g. `'include'`, so only an unquoted one's
             # can match.
@@ -3088,7 +3089,8 @@ def _parameter(definition: dict[str, Any], dialect: str) -> dict[str, Any]:
     # Looker reads a parameter without a type as a string.
     kind = definition.get("type", "string")
     datatype = exp.DataType.build(_PARAMETER_TYPES[kind], dialect=_BIGQUERY).sql(dialect)
-    parameter: dict[str, Any] = {"datatype": datatype}
+    # NULL for clients other than Looker, which leave it out.
+    parameter: dict[str, Any] = {"datatype": datatype, "default": None}
     if "default_value" in definition:
         value = definition["default_value"]
         literal = exp.Literal.number(value) if kind == "number" else exp.Literal.string(value)

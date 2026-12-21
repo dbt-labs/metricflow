@@ -861,7 +861,7 @@ def test_conversion_reads_a_liquid_condition_on_a_parameter_s_value(
     # Other clients leave the flags out, so an unquoted parameter's default is TRUE. Looker quotes
     # a string parameter's value, e.g. `'emea'`, so its condition is never true.
     assert _member(conversion.fragment["datasets"], "orders")["parameters"] == [
-        {"name": "region_is_emea", "datatype": "BOOL"},
+        {"name": "region_is_emea", "datatype": "BOOL", "default": None},
         {"name": "refunds_is_include", "datatype": "BOOL", "default": "TRUE"},
     ]
 
@@ -2484,7 +2484,9 @@ def test_parameter_without_a_type_is_a_string(tmp_path: Path) -> None:
         tmp_path / "shop.model.lkml", [], user_attributes={}, connection="metricflow"
     )
     orders = _member(conversion.fragment["datasets"], "orders")
-    assert orders["parameters"] == [{"name": "store_selector", "datatype": "STRING"}]
+    assert orders["parameters"] == [
+        {"name": "store_selector", "datatype": "STRING", "default": None}
+    ]
 
 
 _SIBLING_VIEWS = """

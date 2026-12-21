@@ -277,7 +277,12 @@ class Loader:
             parameters = {
                 n(parameter.name): Parameter(
                     datatype=build_datatype(parameter.datatype),
-                    default=(sql(parameter.default) if parameter.default is not None else None),
+                    # YAML reads `default: NULL` as null.
+                    default=(
+                        None
+                        if parameter.default is msgspec.UNSET
+                        else sql("NULL" if parameter.default is None else parameter.default)
+                    ),
                 )
                 for parameter in dataset.parameters
             }

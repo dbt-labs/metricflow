@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Annotated, Any, Literal
 
-from msgspec import Meta, Struct, field
+from msgspec import UNSET, Meta, Struct, UnsetType, field
 
 type SqlExpr = str
 type DataType = str
@@ -257,10 +257,16 @@ class Parameter(_Model, frozen=True, kw_only=True):
 
     name: Annotated[str, Meta(description=_NAME_DESCRIPTION)]
     datatype: Annotated[DataType | None, Meta(description="The parameter's data type.")] = None
+    # UNSET when left out, so `default: NULL`, which YAML reads as null, is a default.
     default: Annotated[
-        SqlExpr | None,
-        Meta(description="A constant used when a query passes nothing; NULL when absent."),
-    ] = None
+        SqlExpr | UnsetType | None,
+        Meta(
+            description=(
+                "A constant used when a query passes nothing, e.g. NULL. Without one, every query "
+                "of the dataset must pass the parameter."
+            )
+        ),
+    ] = UNSET
 
 
 class KeyParameter(_Model, frozen=True, kw_only=True):
