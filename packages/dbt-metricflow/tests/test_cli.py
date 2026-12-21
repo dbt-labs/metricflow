@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import logging
 import sys
-import threading
 import urllib.parse
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -15,7 +14,7 @@ from typing import Any, NamedTuple
 
 import pytest
 
-from tests.utils import copy_project, invoke, server_command
+from tests.utils import copy_project, invoke, server_command, serving_http
 
 # dbt is only installed in the plugin's own environment: `task mfsql:test-dbt`.
 pytest.importorskip("dbt.cli.main")
@@ -189,13 +188,8 @@ class _StandInServer:
 
     @contextmanager
     def running(self) -> Generator[_StandInServer, None, None]:
-        thread = threading.Thread(target=self._http.serve_forever, daemon=True)
-        thread.start()
-        try:
+        with serving_http(self._http):
             yield self
-        finally:
-            self._http.shutdown()
-            thread.join(timeout=10)
 
 
 def _dbtsl(project: Path, *args: str, dbt_vars: dict[str, Any] | None = None) -> int:

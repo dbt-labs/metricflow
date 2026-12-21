@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import logging
 import re
+import selectors
 import shutil
+import socket
 import sys
 import threading
 from collections.abc import Generator, Mapping, Sequence
@@ -53,6 +55,34 @@ def invoke(project: Path, *args: str, dbt_vars: Mapping[str, Any] | None = None)
     return dbt_main.dbtRunner().invoke(
         [*args, "--project-dir", str(project), "--profiles-dir", str(project), *vars_args]
     )
+
+
+@contextmanager
+def serving_http(server: ThreadingHTTPServer) -> Generator[None]:
+    """Serve a test's HTTP requests until its context exits."""
+    # Wake the selector directly at teardown, even if the test sent no requests.
+    wake, stop = socket.socketpair()
+    with server, wake, stop, selectors.DefaultSelector() as selector:
+        selector.register(server, selectors.EVENT_READ)
+        selector.register(wake, selectors.EVENT_READ)
+        # The selector waits for connections. handle_request only dispatches them.
+        server.timeout = 0
+
+        def serve() -> None:
+            while True:
+                for key, _ in selector.select():
+                    if key.fileobj is wake:
+                        return
+                    server.handle_request()
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.sendall(b"\0")
+            thread.join(timeout=10)
+            assert not thread.is_alive(), "the test HTTP server did not stop"
 
 
 @contextmanager
