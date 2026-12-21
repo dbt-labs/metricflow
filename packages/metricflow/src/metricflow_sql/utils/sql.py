@@ -552,6 +552,82 @@ def nest_aggregation(select: exp.Select, aliases: set[str]) -> bool:
     return True
 
 
+def nest_inner_windows(select: exp.Select, aliases: set[str]) -> None:
+    """
+    Computes each window another window reads in a derived table of its own, a level for each
+    depth, as warehouses can't nest windows. Runs after nest_aggregation, so the windows read
+    the aggregated rows:
+
+        SELECT m, LAG(r / SUM(r) OVER ()) OVER (ORDER BY m) AS p FROM aggregated
+        =>
+        SELECT windowed.m AS m, LAG(windowed.r / windowed._window_0) OVER (ORDER BY windowed.m) AS p
+        FROM (SELECT SUM(r) OVER () AS _window_0, m AS m, r AS r FROM aggregated) AS windowed
+    """
+    while (inner := _inner_windows(select)) and (read := _windowed_reads(select, inner)):
+        names = pick_aliases_for_subquery(read, select, "_window")
+        alias = find_new_name(aliases, "windowed")
+        aliases.add(alias)
+        nest_clauses(select, _WINDOWED_ARGS, alias, read, names)
+
+
+# What runs before the select's windows, and so moves with the windows it nests.
+_WINDOWED_ARGS = ("from_", "joins", "laterals", "sample", "prewhere", "where")
+
+
+def _in_scope(node: exp.Expr, select: exp.Select) -> bool:
+    return node.parent_select is select
+
+
+def _inner_windows(select: exp.Select) -> list[exp.Window]:
+    """The select's windows that another of its windows reads, and that read none themselves."""
+    windows = [window for window in select.find_all(exp.Window) if _in_scope(window, select)]
+    return [
+        window
+        for window in windows
+        if isinstance(window.find_ancestor(exp.Window, exp.Select), exp.Window)
+        and not any(other.find_ancestor(exp.Window) is window for other in windows)
+    ]
+
+
+def _is_window_function(node: exp.Expr) -> bool:
+    """Whether `node` is what a window computes, e.g. the SUM of `SUM(x) OVER ()`."""
+    while isinstance(node.parent, exp.IgnoreNulls | exp.RespectNulls):
+        node = node.parent
+    return isinstance(node.parent, exp.Window) and node.arg_key == "this"
+
+
+def _windowed_reads(select: exp.Select, inner: list[exp.Window]) -> list[exp.Expr]:
+    """
+    `inner`, and the columns of the select's sources its other clauses read, or none when what
+    runs before its windows can't move: a grouping that nest_aggregation left, an aggregate, a
+    named window, or a subquery reading the select's sources.
+    """
+    if any(select.args.get(arg) for arg in ("group", "having", "windows")):
+        return []
+    sources = {
+        source.alias_or_name
+        for source in (select.args.get("from_"), *(select.args.get("joins") or []))
+        if source
+    }
+    moved = set(map(id, inner))
+    read: list[exp.Expr] = list(inner)
+
+    def collect(node: exp.Expr) -> bool:
+        if id(node) in moved:
+            return True
+        if isinstance(node, exp.AggFunc) and not _is_window_function(node):
+            return False
+        if isinstance(node, exp.Column) and node.table in sources:
+            if not _in_scope(node, select):
+                return is_shadowed(node, node.table, select)
+            read.append(node)
+            return True
+        return all(collect(child) for child in node.iter_expressions())
+
+    clauses = [clause for arg in _WINDOW_ARGS for clause in ensure_list(select.args.get(arg))]
+    return read if all(map(collect, clauses)) else []
+
+
 def _grouped_reads(select: exp.Select, dimensions: list[exp.Expr]) -> list[exp.Expr]:
     """
     The GROUP BY keys and aggregates the select's windows and what runs after them read, each as

@@ -97,10 +97,21 @@ def _isolate(select: exp.Select, scope: Scope, fragment_alias: exp.Identifier) -
     taken: set[str] = set()
     inner_columns: dict[tuple[exp.Expr, bool], exp.Identifier] = {}
     outer_projections = []
+    # HAVING becomes the outer select's WHERE, which runs before the outer select's windows and
+    # after the fragment's: a projection with a window moves to the outer select, so the window
+    # runs over the groups HAVING keeps.
+    windowed: list[exp.Expr] = []
+    having = select.args.get("having") is not None
 
     # Deduplicate projection names, so that they can be unambiguously referenced from outer scopes
-    for projection in select.expressions:
+    for projection in list(select.expressions):
         name = projection.args["alias"]
+        if having and find_in_scope(projection.this, exp.Window):
+            reserve_name(name, taken)
+            projection.pop()
+            windowed.append(projection.this)
+            outer_projections.append(projection)
+            continue
         inner = reserve_name(name, taken)
         projection.set("alias", inner)
         inner_columns.setdefault(_key(projection.this), inner)
@@ -113,7 +124,9 @@ def _isolate(select: exp.Select, scope: Scope, fragment_alias: exp.Identifier) -
     filled = order is not None and any(o.args.get("with_fill") for o in order.expressions)
     fragment_order = order.copy() if order is not None and filled else None
 
-    _rewrite_for_outer(clauses, select, scope, fragment_alias, inner_columns, taken)
+    _rewrite_for_outer(
+        [*clauses.values(), *windowed], select, scope, fragment_alias, inner_columns, taken
+    )
 
     for arg, clause in clauses.items():
         select.set(arg, None)
@@ -137,7 +150,7 @@ def _isolate(select: exp.Select, scope: Scope, fragment_alias: exp.Identifier) -
 
 
 def _rewrite_for_outer(
-    clauses: dict[str, exp.Expr],
+    clauses: list[exp.Expr],
     select: exp.Select,
     scope: Scope,
     fragment_alias: exp.Identifier,
@@ -145,8 +158,9 @@ def _rewrite_for_outer(
     taken: set[str],
 ) -> None:
     """
-    Rewrites the clauses in place to read what the select computes through its
-    derived table, projecting from the select whatever it does not project yet.
+    Rewrites the clauses, and the projections that move with them, in place to read what the
+    select computes through its derived table, projecting from the select whatever it does not
+    project yet.
     """
     local_columns = {id(column) for column in scope.local_columns}
     scope_columns = {id(column) for column in scope.columns}
@@ -204,7 +218,7 @@ def _rewrite_for_outer(
             for child in node.iter_expressions():
                 move(child, nested or isinstance(node, exp.Query))
 
-    for clause in clauses.values():
+    for clause in clauses:
         move(clause, nested=False)
 
 
