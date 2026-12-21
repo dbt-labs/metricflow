@@ -353,7 +353,13 @@ def typed_null(datatype: exp.DataType | None) -> exp.Expr:
 
 
 def is_window_function(node: exp.Expr) -> bool:
-    return isinstance(node, exp.AggFunc) and isinstance(node.parent, exp.Window)
+    if not isinstance(node, exp.AggFunc):
+        return False
+    # IGNORE NULLS and RESPECT NULLS sit between a window and its function.
+    parent = node.parent
+    while isinstance(parent, exp.IgnoreNulls | exp.RespectNulls) and parent.this is node:
+        node, parent = parent, parent.parent
+    return isinstance(parent, exp.Window) and parent.this is node
 
 
 _AGGREGATE_WRAPPERS = (exp.Filter, exp.IgnoreNulls, exp.RespectNulls, exp.WithinGroup)
