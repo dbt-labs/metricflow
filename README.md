@@ -1,7 +1,7 @@
 # MetricFlow v2
 <sub>The next version of MetricFlow - still a work in progress!</sub>
 
-MetricFlow is a semantic layer, enabling simplified and trustworthy access to your data.
+MetricFlow is a semantic layer that enables simplified and trustworthy access to your data.
 
 You model your data once, mapping higher-order concepts (metrics, entities, relationships, etc.) to raw data (tables, columns). 
 Then you integrate it everywhere (AI agents, BI tools, etc.), ensuring everyone uses the data correctly.
