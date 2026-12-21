@@ -38,6 +38,7 @@ from metricflow_sql.compiler.catalog.protocols import ColumnLike
 from metricflow_sql.compiler.catalog.semantic import SemanticCatalog
 from metricflow_sql.compiler.guard import Denied, Guard
 from metricflow_sql.compiler.rules.constellation_permissions import apply_constellation_permissions
+from metricflow_sql.compiler.rules.dialect_rewrites import rewrite_for_dialect
 from metricflow_sql.compiler.rules.expand_constellations import ExpandConstellationsRule
 from metricflow_sql.compiler.rules.expand_datasets import ExpandDatasetsRule
 from metricflow_sql.compiler.rules.expand_fill import expand_fills
@@ -129,6 +130,10 @@ PLANNER_RULES: Sequence[OptimizerFn] = (
     nest_dependent_projections,
 )
 
+# Rules that read the plan's types, so run once it's typed. A plan for another engine isn't typed,
+# so a rule finds no types there and should leave it.
+OPTIMIZER_RULES: Sequence[OptimizerFn] = (rewrite_for_dialect,)
+
 
 # The rules that expand a query ExpandDatasetsRule writes over semantic tables, e.g. an entity's
 # rows reading its sources, as the planner expanded the query it's in.
@@ -151,6 +156,7 @@ class Compiler:
         rewrite_rules: Sequence[OptimizerFn] = (),
         analyzer_rules: Sequence[OptimizerFn] = ANALYZER_RULES,
         planner_rules: Sequence[OptimizerFn] = PLANNER_RULES,
+        optimizer_rules: Sequence[OptimizerFn] = OPTIMIZER_RULES,
         catalog: str | None = None,
         db: str | None = None,
         input_dialect: DialectType = None,
@@ -158,8 +164,12 @@ class Compiler:
         engine_dialects: Mapping[str, str] | None = None,
         normalization_strategy: NormalizationStrategy | None = None,
     ) -> None:
-        """A statement compiles in three phases of rules: `rewrite_rules`, then `analyzer_rules`,
-        then `planner_rules`. Each rule takes the arguments it names, e.g. `dialect` or `db`.
+        """A statement compiles in four phases of rules: `rewrite_rules`, then `analyzer_rules`,
+        then `planner_rules`, then, once the plan is typed, `optimizer_rules`. Each rule takes the
+        arguments it names, e.g. `dialect` or `db`.
+
+        `optimizer_rules` are passed `dialect` (the query's) and `output_dialect` (the dialect the
+        plan is written in, its engine's if it names one).
 
         `rewrite_rules` rewrite each parsed statement before it's checked as a query, e.g. Trino's
         `SHOW TABLES` into its `information_schema` query, as Trino's own statement rewrite does.
@@ -175,6 +185,7 @@ class Compiler:
         self.rewrite_rules = rewrite_rules
         self.analyzer_rules = analyzer_rules
         self.planner_rules = planner_rules
+        self.optimizer_rules = optimizer_rules
         self.catalog = catalog
         self.db = db
         self.input_dialect = input_dialect
@@ -374,6 +385,9 @@ class Compiler:
                 annotate_types(planned, dialect=query_dialect, overwrite_types=False)
                 for amount in amounts:
                     amount.type = None
+            arguments = {"dialect": query_dialect, "output_dialect": dialect}
+            for rule in self.optimizer_rules:
+                planned = _apply(rule, planned, arguments)
             # The planned tree is discarded, so the generator needn't copy it first.
             out.append(planned.sql(dialect=dialect, pretty=True, identify=True, copy=False))
 

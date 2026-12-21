@@ -34,6 +34,10 @@ Names of datasets, entities, constellations, fields, and references to them foll
 - **Store them as fully quoted, normalized SQL,** e.g. `"SALES"."Net Orders"` and `"AMOUNT"` on Snowflake. This covers specs and registry columns.
 - **Read and write that text in the main dialect and its normalization strategy,** the registry's. Never use sqlglot's default dialect. Fragment text is the one exception: it's parsed in its own fragment's dialect, then normalized with the main strategy.
 
+### Dialect-specific SQL
+
+Fix dialect bugs in sqlglot, not here: if a warehouse rejects the SQL sqlglot generates, or reads it differently, fix sqlglot's generator for that dialect. Only SQL that is correct but slow in one warehouse is rewritten here, in `compiler/rules/dialect_rewrites.py`, e.g. BigQuery's `IS NOT DISTINCT FROM` in a join, which it doesn't hash.
+
 ### Comments
 
 Comments say why, never what: never restate the code.

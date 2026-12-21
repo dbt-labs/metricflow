@@ -232,6 +232,9 @@ def compile_sql(
     compiler.planner_rules = tuple(
         step for rule in compiler.planner_rules for step in (rule, _assert_ast_integrity)
     )
+    compiler.optimizer_rules = tuple(
+        step for rule in compiler.optimizer_rules for step in (rule, _assert_ast_integrity)
+    )
     if guard is None:
         return compiler.compile(input_sql, **(compile_options or {})).out_sql
     assert registry is not None
