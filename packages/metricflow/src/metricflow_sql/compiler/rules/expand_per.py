@@ -373,7 +373,7 @@ def _expand_over(
         None,
     )
     # Before EXCLUDING is resolved, which may exclude the key.
-    per_fills = _take_fills(projections)
+    per_fills = _take_fills(projections, dialect)
     _resolve_partition_by_excluding(exclusions, groups, dialect)
     if not has_per:
         return None
@@ -398,7 +398,7 @@ def _expand_over(
     return outer, rows
 
 
-def _take_fills(projections: list[exp.Expr]) -> list[exp.Ordered]:
+def _take_fills(projections: list[exp.Expr], dialect: DialectType) -> list[exp.Ordered]:
     """Removes the PER keys' WITH FILL, e.g. in SUM(x) PER (ds WITH FILL), and returns them."""
     taken: list[exp.Ordered] = []
     for projection in projections:
@@ -410,8 +410,16 @@ def _take_fills(projections: list[exp.Expr]) -> list[exp.Ordered]:
             and node.args.get("with_fill") is not None
         ]
         for fill in fills:
+            same_key = next((other for other in taken if other.this == fill.this), None)
+            # The query fills each key once, so a second fill with other bounds would be ignored.
+            if same_key is not None and same_key.args["with_fill"] != fill.args["with_fill"]:
+                _fail(
+                    dialect,
+                    "Unsupported query - PER fills of one key need the same FROM and TO",
+                    fill,
+                )
             fill.replace(fill.this.copy())
-            if all(fill.this != other.this for other in taken):
+            if same_key is None:
                 taken.append(fill)
     return taken
 

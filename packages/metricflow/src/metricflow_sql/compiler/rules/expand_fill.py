@@ -37,8 +37,9 @@ def expand_fills(expression: exp.Expr, dialect: DialectType = None) -> exp.Expr:
 
 def expand_fill(select: exp.Select, dialect: DialectType = None) -> exp.Select:
     """
-    Adds a row for each spine value between the key's first and last, for each combination of
-    the ORDER BY keys before it, so e.g. a window reads every year, not just years with rows:
+    Adds a row for each spine value between the key's first and last, or up to the fill's TO,
+    for each combination of the ORDER BY keys before it, so e.g. a window reads every year, not
+    just years with rows:
 
         SELECT q, y, SUM(x) FROM t GROUP BY q, y
         ORDER BY q, y WITH FILL FROM (SELECT DISTINCT year FROM date_dim)
@@ -78,10 +79,15 @@ def expand_fill(select: exp.Select, dialect: DialectType = None) -> exp.Select:
 
     fill_keys = [resolve(fill.this) for fill in fills]
     spines: list[exp.Select] = []
+    ends: list[exp.Expr | None] = []
     for fill, key in zip(fills, fill_keys, strict=True):
         with_fill = fill.args["with_fill"]
-        if any(with_fill.args.get(arg) for arg in ("to", "step", "interpolate")):
-            _fail(dialect, "Unsupported query - WITH FILL takes no TO or STEP", fill)
+        if any(with_fill.args.get(arg) for arg in ("step", "interpolate")):
+            _fail(dialect, "Unsupported query - WITH FILL takes no STEP", fill)
+        # A bare WITH FILL parses each bound as False.
+        to = with_fill.args.get("to") or None
+        if to is not None and to.find(exp.Column):
+            _fail(dialect, "Unsupported query - WITH FILL TO can't read a column", fill)
         source = with_fill.args.get("from_")
         if not (isinstance(source, exp.Subquery) and isinstance(source.this, exp.Select)):
             _fail(
@@ -96,6 +102,7 @@ def expand_fill(select: exp.Select, dialect: DialectType = None) -> exp.Select:
         if spine.args.get("distinct") is None:
             spine.distinct(copy=False)
         spines.append(spine)
+        ends.append(to.copy() if to is not None else None)
 
     group = select.args.get("group")
     groups = list(dict.fromkeys(normalize_group(group))) if group is not None else [()]
@@ -176,6 +183,19 @@ def expand_fill(select: exp.Select, dialect: DialectType = None) -> exp.Select:
 
     def bound(function: str, alias: exp.Identifier) -> exp.Expr:
         return exp.select(exp.func(function, exp.column(alias))).from_(unfilled_name).subquery()
+
+    def spine_range(i: int) -> exp.Expr:
+        # A spine usually spans more than the rows, e.g. a calendar's future days, so it's cut to
+        # the rows' first value, and their last, or TO's, which a query reads past the last row
+        # with, e.g. a 30-day window on a day after a customer's last order.
+        low = bound("MIN", key_aliases[i])
+        end = ends[i]
+        if end is None:
+            return exp.Between(
+                this=spine_keys[i].copy(), low=low, high=bound("MAX", key_aliases[i])
+            )
+        # Exclusive, as ClickHouse's TO.
+        return exp.and_(spine_keys[i].copy() >= low, spine_keys[i].copy() < end.copy())
 
     spine_names = [
         internal_alias(used, "spine" if len(spines) == 1 else f"spine_{i}")
@@ -258,18 +278,7 @@ def expand_fill(select: exp.Select, dialect: DialectType = None) -> exp.Select:
         ).from_(spines[filled[0]].subquery(spine_names[filled[0]]))
         for i in filled[1:]:
             keys = keys.join(spines[i].subquery(spine_names[i]), join_type="CROSS")
-        keys = keys.where(
-            exp.and_(
-                *(
-                    exp.Between(
-                        this=spine_keys[i].copy(),
-                        low=bound("MIN", key_aliases[i]),
-                        high=bound("MAX", key_aliases[i]),
-                    )
-                    for i in filled
-                )
-            )
-        )
+        keys = keys.where(exp.and_(*(spine_range(i) for i in filled)))
         if independent:
             # Rows with a NULL key have no values to fill between.
             where = exp.and_(*(exp.column(key_aliases[i]).is_(exp.null()).not_() for i in filled))
