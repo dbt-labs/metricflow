@@ -11,6 +11,8 @@ from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from select import select
+from socket import socketpair
 from typing import Any, NamedTuple
 from uuid import UUID
 
@@ -199,13 +201,20 @@ class _StandInServer:
 
     @contextmanager
     def running(self) -> Generator[_StandInServer, None, None]:
-        thread = threading.Thread(target=self._http.serve_forever, daemon=True)
-        thread.start()
-        try:
-            yield self
-        finally:
-            self._http.shutdown()
-            thread.join(timeout=10)
+        stop_reader, stop_writer = socketpair()
+        with self._http, stop_reader, stop_writer:
+            # The default serve_forever shutdown poll adds up to half a second per stop.
+            def serve() -> None:
+                while stop_reader not in select([self._http, stop_reader], [], [])[0]:
+                    self._http.handle_request()
+
+            thread = threading.Thread(target=serve, daemon=True)
+            thread.start()
+            try:
+                yield self
+            finally:
+                stop_writer.sendall(b"\0")
+                thread.join()
 
 
 def _run_results(project: Path) -> dict[str, dict[str, Any]]:
