@@ -13,7 +13,7 @@ from sqlglot.optimizer.scope import (
 )
 
 from metricflow_sql.compiler.guard import TRUSTED
-from metricflow_sql.utils.sql import reserve_name
+from metricflow_sql.utils.sql import group_all_keys, reserve_name
 
 # Clauses that are not part of the fragment. They move to the outer select.
 _NON_FRAGMENT_ARGS = ("having", "qualify", "distinct", "order", "limit", "offset")
@@ -114,7 +114,7 @@ def _isolate(select: exp.Select, scope: Scope, fragment_alias: exp.Identifier) -
             continue
         inner = reserve_name(name, taken)
         projection.set("alias", inner)
-        inner_columns.setdefault(_key(projection.this), inner)
+        inner_columns.setdefault(_key(projection.this.unnest()), inner)
         outer_projections.append(exp.alias_(exp.column(inner, fragment_alias), name, copy=False))
     outer = exp.select(*outer_projections, copy=False)
 
@@ -165,7 +165,7 @@ def _rewrite_for_outer(
     local_columns = {id(column) for column in scope.local_columns}
     scope_columns = {id(column) for column in scope.columns}
 
-    grouped = _grouping_expressions(group) if (group := select.args.get("group")) else set()
+    grouped = _grouping_expressions(select) if select.args.get("group") else set()
 
     # Subqueries that read a column of the select, at any depth. Nothing inside any
     # other subquery can move, so the walk skips them. A climb stops at a query
@@ -230,7 +230,10 @@ def _key(node: exp.Expr) -> tuple[exp.Expr, bool]:
     return node, bool(node.meta.get(TRUSTED))
 
 
-def _grouping_expressions(group: exp.Group) -> set[exp.Expr]:
+def _grouping_expressions(select: exp.Select) -> set[exp.Expr]:
+    group = select.args["group"]
+    if group.args.get("all") and not group.expressions:
+        return {select.expressions[i].unalias().unnest() for i in group_all_keys(select)}
     return {
         node
         for expression in group.iter_expressions()
