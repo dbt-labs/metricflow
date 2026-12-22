@@ -22,22 +22,25 @@ runs:
   using: "composite"
 
   steps:
-  - name: Set Linux Release Environment Variable
+  - name: Get the Linux release
+    id: linux
     if: runner.os == 'Linux'
     shell: bash
-    run: echo "LINUX_RELEASE=$(lsb_release -rs)" >> $GITHUB_ENV
+    run: echo "release=$(lsb_release -rs)" >> "$GITHUB_OUTPUT"
 
   - name: Set up Python ${{ inputs.python_version }}
-    uses: actions/setup-python@v6
+    uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
     with:
       python-version: "${{ inputs.python-version }}"
 
   - name: Create a JSON File With the `hatch` Environment Cache Configuration
     shell: bash
-    run: "echo '${{ inputs.hatch-environment-cache-config-json }}' > hatch-environment-cache-config.json"
+    run: printf '%s\n' "$CONFIG_JSON" > hatch-environment-cache-config.json
+    env:
+      CONFIG_JSON: ${{ inputs.hatch-environment-cache-config-json }}
 
   # Cache the dependencies installed by Hatch so that we don't need to reinstall them on every run.
-  - uses: actions/cache@v5
+  - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
     with:
       # Save pip cache.
       # Save Hatch environments.
@@ -62,7 +65,7 @@ runs:
             , 'hatch-environment-cache-config.json'
           )
         }}" AND
-        linux_release: "${{ env.LINUX_RELEASE }}" AND
+        linux_release: "${{ steps.linux.outputs.release }}" AND
         cache-pre-commit-environment: "${{ inputs.cache-pre-commit-environment }}" AND
         manual_update_key: 3
 

@@ -33,7 +33,7 @@ permissions:
 
 jobs:
   changelog:
-    uses: dbt-labs/actions/.github/workflows/changelog-existence.yml@main
+    uses: dbt-labs/actions/.github/workflows/changelog-existence.yml@6ccf05829633e790f7a3a6fd6e5ec21164cd4e81 # main
     with:
       changelog_comment: 'Thank you for your pull request! We could not find a changelog entry for this change. For details on how to document a change, see [the contributing guide](https://github.com/dbt-labs/metricflow/blob/main/CONTRIBUTING.md).'
       skip_label: 'Skip Changelog'

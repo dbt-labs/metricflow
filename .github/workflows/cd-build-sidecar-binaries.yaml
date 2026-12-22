@@ -129,14 +129,14 @@ jobs:
         shell: bash
         # DI-4871: stdlib-only script (scripts/sidecar_release/), no hatch env needed --
         # runnable locally against a real `sidecar/mf_entry.dist/` build the same way.
-        run: python3 -m scripts.sidecar_release.package_archives --dist-dir dist --tag "${{ github.ref_name }}"
+        run: python3 -m scripts.sidecar_release.package_archives --dist-dir dist --tag "$GITHUB_REF_NAME"
 
       - name: Generate build-info.json
         shell: bash
         run: |
           python3 -m scripts.sidecar_release.generate_build_info \
-            --tag "${{ github.ref_name }}" \
-            --commit "${{ github.sha }}" \
+            --tag "$GITHUB_REF_NAME" \
+            --commit "$GITHUB_SHA" \
             --nuitka-version-file build-metadata/nuitka-version.txt \
             --python-version-file build-metadata/python-version.txt \
             --output dist/build-info.json

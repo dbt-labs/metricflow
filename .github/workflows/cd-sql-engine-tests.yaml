@@ -117,7 +117,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       trino:
-        image: trinodb/trino
+        image: trinodb/trino:484@sha256:0d22d9d4333a49dbb3194118d9a14e6726ed90f7eb76afdfe883df90a8b6ece1
         ports:
           - 8080:8080
     steps:

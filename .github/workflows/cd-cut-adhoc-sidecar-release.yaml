@@ -21,8 +21,8 @@ jobs:
       - name: Restrict to main
         shell: bash
         run: |
-          if [[ "${{ github.ref }}" != "refs/heads/main" ]]; then
-            echo "::error::This workflow can only be dispatched from main (got ${{ github.ref }}). An ad hoc sidecar release must not embed unmerged/unreviewed code." >&2
+          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "::error::This workflow can only be dispatched from main (got $GITHUB_REF). An ad hoc sidecar release must not embed unmerged/unreviewed code." >&2
             exit 1
           fi
 

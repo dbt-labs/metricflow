@@ -57,10 +57,13 @@ runs:
     shell: bash
     run: >
       make -e
-      PARALLELISM=${{ inputs.parallelism }}
-      ADDITIONAL_PYTEST_OPTIONS="${{ inputs.additional-pytest-options }}"
-      ${{ inputs.make-target }}
+      PARALLELISM="$PARALLELISM"
+      ADDITIONAL_PYTEST_OPTIONS="$ADDITIONAL_PYTEST_OPTIONS"
+      "$MAKE_TARGET"
     env:
+      PARALLELISM: ${{ inputs.parallelism }}
+      ADDITIONAL_PYTEST_OPTIONS: ${{ inputs.additional-pytest-options }}
+      MAKE_TARGET: ${{ inputs.make-target }}
       MF_SQL_ENGINE_URL: ${{ inputs.mf_sql_engine_url }}
       MF_SQL_ENGINE_PASSWORD: ${{ inputs.mf_sql_engine_password }}
       METRICFLOW_CLIENT_EMAIL: ci-tester@gmail.com
