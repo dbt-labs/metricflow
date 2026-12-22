@@ -13,6 +13,7 @@ from sqlglot.optimizer.scope import (
 )
 
 from metricflow_sql.compiler.guard import TRUSTED
+from metricflow_sql.compiler.rules.expand_per import resolve_window_exclusions
 from metricflow_sql.utils.sql import group_all_keys, reserve_name
 
 # Clauses that are not part of the fragment. They move to the outer select.
@@ -123,6 +124,11 @@ def _isolate(select: exp.Select, scope: Scope, fragment_alias: exp.Identifier) -
     order = clauses.get("order")
     filled = order is not None and any(o.args.get("with_fill") for o in order.expressions)
     fragment_order = order.copy() if order is not None and filled else None
+
+    # The outer select has no GROUP BY. Resolve exclusions while the fragment's keys
+    # are still available so the rewrite can project them for the outer windows.
+    if windowed:
+        resolve_window_exclusions(select, windowed)
 
     _rewrite_for_outer(
         [*clauses.values(), *windowed], select, scope, fragment_alias, inner_columns, taken
