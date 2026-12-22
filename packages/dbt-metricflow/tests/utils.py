@@ -131,9 +131,6 @@ def stand_in(
             pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
+    # An HTTP request to wake the server would break tests that assert no requests were sent.
+    with serving_http(server):
         yield f"http://127.0.0.1:{server.server_address[1]}", requests
-    finally:
-        server.shutdown()
-        server.server_close()
