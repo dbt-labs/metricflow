@@ -1109,3 +1109,24 @@ def _answer_session(statement: exp.Expr, dialect: Dialect) -> SessionUpdate | No
 
 def _decline_session(statement: exp.Expr, dialect: Dialect) -> SessionUpdate | None:
     return None
+
+
+@pytest.mark.parametrize("group_by", ["ALL", "region, name"])
+def test_having_preserves_partition_by_excluding(group_by: str) -> None:
+    sql = compile_sql(
+        f"""
+        SELECT region, name, SUM(AGG(purchases.revenue)) OVER (PARTITION BY EXCLUDING name) AS total
+        FROM customers
+        GROUP BY {group_by}
+        HAVING AGG(purchases.revenue) > 0
+        """,
+        REGISTRIES,
+        catalog="jaffle",
+        db="public",
+    )
+    with duckdb.connect() as conn:
+        assert sorted(conn.execute(sql).fetchall()) == [
+            ("north", "Ada", 78),
+            ("north", "Edsger", 78),
+            ("south", "Grace", 8),
+        ]
