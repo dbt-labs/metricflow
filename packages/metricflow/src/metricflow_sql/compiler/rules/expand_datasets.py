@@ -77,6 +77,7 @@ from metricflow_sql.utils.sql import (
     conjuncts,
     group_all_keys,
     group_of_sets,
+    grouping_keys,
     grouping_weights,
     in_per,
     internal_alias,
@@ -182,13 +183,6 @@ def _unnested_path(select: exp.Select) -> exp.Column | exp.Dot | None:
         case exp.From(this=exp.Unnest(expressions=[exp.Column() | exp.Dot() as path])):
             return path
     return None
-
-
-def _projection_at(select: exp.Select, grouping: exp.Expr) -> exp.Expr:
-    """A position, e.g. ROLLUP (1, 2), is its projection's."""
-    if grouping.is_int and 0 < int(grouping.name) <= len(select.expressions):
-        return cast(exp.Expr, select.expressions[int(grouping.name) - 1]).unalias()
-    return grouping
 
 
 def _in_subquery(node: exp.Expr) -> bool:
@@ -489,7 +483,7 @@ class ExpandDatasetsRule:
         if len(sets) < 2:
             return self._expand_scope(select, ctx, sums, windowed)
         sets = [
-            tuple(_projection_at(select, grouping) for grouping in grouping_set)
+            tuple(key for grouping in grouping_set for key in grouping_keys(select, grouping))
             for grouping_set in sets
         ]
         apart = context(select)
@@ -901,8 +895,7 @@ class ExpandDatasetsRule:
                 if not isinstance(clause, exp.GroupingSets | exp.Cube | exp.Rollup):
                     continue
                 for grouping_set in normalize_group(exp.Group(expressions=[clause])):
-                    for written in grouping_set:
-                        key = _projection_at(select, written)
+                    for key in (k for g in grouping_set for k in grouping_keys(select, g)):
                         if self._measure(key, ctx) is not None:
                             self._fail(
                                 ctx,

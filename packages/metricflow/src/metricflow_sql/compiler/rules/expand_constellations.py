@@ -45,9 +45,10 @@ from metricflow_sql.registry.registry import (
 from metricflow_sql.server.errors import UserError
 from metricflow_sql.utils.sql import (
     column_path,
-    group_all_keys,
+    group_keys,
     group_of_sets,
     grouping_bits,
+    grouping_keys,
     in_per,
     internal_alias,
     is_window_function,
@@ -449,22 +450,11 @@ class ExpandConstellationsRule:
         """
         if not isinstance(group := select.args.get("group"), exp.Group):
             return {}, None, {}
-        projections = [projection.unalias() for projection in select.expressions]
-        # qualify reads a number as a projection's position only at the top of a GROUP BY, not in
-        # ROLLUP, CUBE or GROUPING SETS.
         grouping_sets = [
-            tuple(
-                projections[int(g.name) - 1]
-                if g.is_int and 0 < int(g.name) <= len(projections)
-                else g
-                for g in grouping_set
-            )
+            tuple(key for g in grouping_set for key in grouping_keys(select, g))
             for grouping_set in normalize_group(group)
         ]
-        groupings = tuple(dict.fromkeys(g for grouping_set in grouping_sets for g in grouping_set))
-        # A bare GROUP BY ALL; with expressions, ALL is just the default quantifier.
-        if group.args.get("all") and not groupings:
-            groupings = tuple(projections[i] for i in group_all_keys(select))
+        groupings = group_keys(select)
 
         output_names = {
             projection.unalias(): projection.alias_or_name for projection in select.expressions

@@ -51,9 +51,11 @@ from metricflow_sql.compiler.rules.nest_grouped_subqueries import nest_grouped_s
 from metricflow_sql.compiler.rules.nest_joined_sources import nest_joined_sources
 from metricflow_sql.compiler.rules.nest_windows import nest_windows
 from metricflow_sql.compiler.rules.passthrough_tables import name_passthrough_tables
+from metricflow_sql.compiler.rules.validate import post_validate, pre_validate
 from metricflow_sql.compiler.session import SessionStatement
 from metricflow_sql.compiler.table_arguments import bind_table_arguments
 from metricflow_sql.utils.normalize import normalizing_dialect
+from metricflow_sql.utils.sql import remove_redundant_parens
 
 
 def qualify_tables(
@@ -115,6 +117,8 @@ ANALYZER_RULES: Sequence[OptimizerFn] = (
 )
 
 PLANNER_RULES: Sequence[OptimizerFn] = (
+    remove_redundant_parens,
+    pre_validate,
     nest_joined_sources,
     apply_constellation_permissions,
     isolate_fragments,
@@ -128,6 +132,7 @@ PLANNER_RULES: Sequence[OptimizerFn] = (
     nest_grouped_subqueries,
     nest_windows,
     nest_dependent_projections,
+    post_validate,
 )
 
 # Rules that read the plan's types, so run once it's typed. A plan for another engine isn't typed,

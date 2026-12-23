@@ -7,28 +7,16 @@ a join, which it doesn't hash. If the dialect needs different SQL to mean the sa
 rejects the SQL sqlglot generates, that's a transpilation bug: fix it in sqlglot's generator for
 the dialect instead.
 
-Each rewrite names the node types it reads and the dialects it applies to. The step walks the plan
-once, for the rewrites of the output dialect only, and doesn't walk it at all when there are none.
-A rewrite gets a node of one of its types, exactly, and returns its replacement, or the node itself
-to leave it. A replacement isn't walked again. The plan is typed by then, so a rewrite can read its
+Only the output dialect's rewrites run. The plan is typed by then, so a rewrite can read its
 operands' types.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass
-
 from sqlglot import exp
 from sqlglot.dialects.bigquery import BigQuery
-from sqlglot.dialects.dialect import Dialect, DialectType
 
-
-@dataclass(frozen=True)
-class DialectRewrite:
-    nodes: tuple[type[exp.Expr], ...]
-    dialects: tuple[type[Dialect], ...]
-    rewrite: Callable[[exp.Expr], exp.Expr]
+from metricflow_sql.utils.sql import NodeRule, NodeRules
 
 
 def _expand_null_safe_join(condition: exp.Expr) -> exp.Expr:
@@ -84,26 +72,6 @@ def _is_never_nan(column: exp.Column) -> bool:
 
 
 # Only rewrites that can't go into sqlglot; see the module's docstring.
-REWRITES: tuple[DialectRewrite, ...] = (
-    DialectRewrite(nodes=(exp.NullSafeEQ,), dialects=(BigQuery,), rewrite=_expand_null_safe_join),
+rewrite_for_dialect = NodeRules(
+    NodeRule(nodes=(exp.NullSafeEQ,), apply=_expand_null_safe_join, dialects=(BigQuery,)),
 )
-
-
-def rewrite_for_dialect(expression: exp.Expr, output_dialect: DialectType = None) -> exp.Expr:
-    dialect = Dialect.get_or_raise(output_dialect)
-    by_node: dict[type[exp.Expr], list[Callable[[exp.Expr], exp.Expr]]] = {}
-    for rewrite in REWRITES:
-        if isinstance(dialect, rewrite.dialects):
-            for node in rewrite.nodes:
-                by_node.setdefault(node, []).append(rewrite.rewrite)
-    if not by_node:
-        return expression
-
-    def visit(node: exp.Expr) -> exp.Expr:
-        for rewrite in by_node.get(type(node), ()):
-            replacement = rewrite(node)
-            if replacement is not node:
-                return replacement
-        return node
-
-    return expression.transform(visit, copy=False)

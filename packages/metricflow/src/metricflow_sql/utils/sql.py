@@ -8,14 +8,16 @@ import itertools
 import logging
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from typing import cast, overload
 
 from sqlglot import exp, parse_one
-from sqlglot.dialects.dialect import NormalizationStrategy
+from sqlglot.dialects.dialect import Dialect, DialectType, NormalizationStrategy
 from sqlglot.helper import ensure_list, find_new_name
 from sqlglot.optimizer.helpers import projection_has_aggregate
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.optimizer.scope import Scope, build_scope, find_in_scope, traverse_scope
+from sqlglot.optimizer.simplify import simplify_parens
 
 from metricflow_sql.utils.normalize import canonical
 
@@ -30,6 +32,61 @@ UNKNOWN = exp.DType.UNKNOWN.into_expr()
 # Reference datatypes stored before `REF(name)` are spelled `TABLE('name')`, or earlier
 # `entity('name')`: bundles and registry rows hold them for good, e.g. `TABLE('item')` -> `item`.
 _LEGACY_REF_DATATYPE = re.compile(r"^(?:table|entity)\('(?P<target>[^']+)'\)$", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class NodeRule:
+    """
+    `apply` runs on nodes of exactly these types. It returns a replacement, the node itself to
+    keep it, or raises to fail the query. With `dialects`, it runs only for those output dialects.
+    """
+
+    nodes: tuple[type[exp.Expr], ...]
+    apply: Callable[[exp.Expr], exp.Expr]
+    dialects: tuple[type[Dialect], ...] | None = None
+
+
+def apply_node_rules(
+    expression: exp.Expr, rules: Iterable[NodeRule], output_dialect: DialectType = None
+) -> exp.Expr:
+    """Applies `rules` in one walk. The first replacement wins, and isn't walked again."""
+    dialect = Dialect.get_or_raise(output_dialect)
+    by_node: dict[type[exp.Expr], list[Callable[[exp.Expr], exp.Expr]]] = {}
+    for rule in rules:
+        if rule.dialects is not None and not isinstance(dialect, rule.dialects):
+            continue
+        for node in rule.nodes:
+            by_node.setdefault(node, []).append(rule.apply)
+    if not by_node:
+        return expression
+
+    def visit(node: exp.Expr) -> exp.Expr:
+        for apply in by_node.get(type(node), ()):
+            replacement = apply(node)
+            if replacement is not node:
+                return replacement
+        return node
+
+    return expression.transform(visit, copy=False)
+
+
+class NodeRules:
+    """A compiler rule that applies `rules`."""
+
+    def __init__(self, *rules: NodeRule) -> None:
+        self.rules = rules
+
+    def __call__(self, expression: exp.Expr, output_dialect: DialectType = None) -> exp.Expr:
+        return apply_node_rules(expression, self.rules, output_dialect)
+
+
+def remove_redundant_parens(expression: exp.Expr, output_dialect: DialectType = None) -> exp.Expr:
+    """Removes parentheses that don't change the meaning, e.g. `(a * 2) + 1` => `a * 2 + 1`."""
+    for paren in reversed(list(expression.find_all(exp.Paren))):
+        simplified = simplify_parens(paren, output_dialect)
+        if simplified is not paren:
+            paren.replace(simplified)
+    return expression
 
 
 def type_or_unknown(datatype: exp.DataType | None) -> exp.DataType:
@@ -305,17 +362,51 @@ def get_groupings(group: exp.Group) -> frozenset[exp.Expr]:
     """
     Get all groupings from a GROUP BY expression, without listing a CUBE's 2^n grouping sets.
     """
-    keys: list[exp.Expr] = []
-    for clause in group.expressions:
+    return frozenset(_group_items(group))
+
+
+def group_keys(select: exp.Select) -> tuple[exp.Expr, ...]:
+    """
+    The expressions `select` groups by, in order: a bare GROUP BY ALL's projections, or the keys
+    of every GROUP BY item, as grouping_keys gives them.
+    """
+    group = select.args.get("group")
+    if not isinstance(group, exp.Group):
+        return ()
+    # A bare GROUP BY ALL; with expressions, ALL is just the default quantifier.
+    if group.args.get("all") and not group.expressions:
+        return tuple(
+            cast(exp.Expr, select.expressions[i]).unalias() for i in group_all_keys(select)
+        )
+    return tuple(
+        dict.fromkeys(key for item in _group_items(group) for key in grouping_keys(select, item))
+    )
+
+
+def grouping_keys(select: exp.Select, grouping: exp.Expr) -> tuple[exp.Expr, ...]:
+    """
+    The keys a GROUP BY item stands for, e.g. `a` and `b` for `(a, b)`. A position, e.g. in
+    ROLLUP (1, 2), is its projection: qualify reads one only at the top of a GROUP BY.
+    """
+    projections = select.expressions
+    return tuple(
+        cast(exp.Expr, projections[int(key.name) - 1]).unalias()
+        if key.is_int and 0 < int(key.name) <= len(projections)
+        else key
+        for key in _grouping_set_keys(grouping)
+    )
+
+
+def _group_items(group: exp.Group) -> Iterator[exp.Expr]:
+    for clause in cast(list[exp.Expr], group.expressions):
         match clause:
             case exp.GroupingSets(expressions=sets):
                 for grouping_set in sets:
-                    keys.extend(_grouping_set_keys(grouping_set))
+                    yield from _grouping_set_keys(grouping_set)
             case exp.Cube(expressions=expressions) | exp.Rollup(expressions=expressions):
-                keys.extend(expressions)
+                yield from cast(list[exp.Expr], expressions)
             case expression:
-                keys.append(expression)
-    return frozenset(keys)
+                yield expression
 
 
 def grouping_weights(count: int) -> list[int]:
