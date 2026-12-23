@@ -1,8 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 
-<!-- The server reads Trino SQL, which Tableau's Presto dialect writes. On top of it, AGG: the only
-     aggregate of a metric. Tableau matches a function by name and argument types, so AGG has one
-     definition per type a metric can have. -->
+<!-- The server reads Trino SQL, which Tableau's Presto dialect writes. On top of it:
+     - AGG, the only aggregate of a metric. Tableau matches a function by name and argument types,
+       so AGG has one definition per type a metric can have.
+     - Functions the Presto dialect lacks, or gets wrong even on Trino. Each formula is the Trino SQL
+       Tableau sends, written as Trino itself needs it: the server translates it for its warehouse. -->
 <dialect name='MetricFlowSQL'
          class='dbt_semantic_layer_v2'
          base='PrestoDialect'
@@ -39,6 +41,72 @@
       <formula>AGG(%1)</formula>
       <unagg-formula>%1</unagg-formula>
       <argument type='datetime'/>
+    </function>
+
+    <!-- The Presto dialect has no formula for ATAN2 or SPACE. Trino's RPAD refuses a negative
+         length. -->
+    <function group='numeric' name='ATAN2' return-type='real'>
+      <formula>ATAN2(%1, %2)</formula>
+      <argument type='real'/>
+      <argument type='real'/>
+    </function>
+    <function group='string' name='SPACE' return-type='str'>
+      <formula>(CASE WHEN %1 &gt;= 0 THEN RPAD('', %1, ' ') END)</formula>
+      <argument type='int'/>
+    </function>
+
+    <!-- The Presto dialect writes TO_UTF8, which gives bytes. Trino's CODEPOINT takes exactly one
+         character, so an empty string is NULL. -->
+    <function group='string' name='ASCII' return-type='int'>
+      <formula>(CASE WHEN LENGTH(%1) &gt; 0 THEN CODEPOINT(CAST(%1 AS VARCHAR(1))) END)</formula>
+      <argument type='str'/>
+    </function>
+    <!-- The Presto dialect writes the text into a regular expression unescaped. -->
+    <function group='string' name='CONTAINS' return-type='bool'>
+      <formula>(STRPOS(%1, %2) &gt; 0)</formula>
+      <argument type='str'/>
+      <argument type='str'/>
+    </function>
+    <!-- The Presto dialect's formula is true for a NULL string and an empty prefix. -->
+    <function group='string' name='STARTSWITH' return-type='bool'>
+      <formula>STARTS_WITH(%1, %2)</formula>
+      <argument type='str'/>
+      <argument type='str'/>
+    </function>
+
+    <!-- A date as a number is days since 1900-01-01, as in Tableau; the Presto dialect counts
+         seconds since 1970. The casts from a number follow, so that each undoes the other. -->
+    <function group='cast' name='INT' return-type='int'>
+      <formula>DATE_DIFF('DAY', DATE '1900-01-01', %1)</formula>
+      <argument type='date'/>
+    </function>
+    <function group='cast' name='INT' return-type='int'>
+      <formula>DATE_DIFF('DAY', DATE '1900-01-01', CAST(%1 AS DATE))</formula>
+      <argument type='datetime'/>
+    </function>
+    <function group='cast' name='FLOAT' return-type='real'>
+      <formula>CAST(DATE_DIFF('DAY', DATE '1900-01-01', %1) AS DOUBLE)</formula>
+      <argument type='date'/>
+    </function>
+    <function group='cast' name='FLOAT' return-type='real'>
+      <formula>(DATE_DIFF('MILLISECOND', TIMESTAMP '1900-01-01 00:00:00', %1) / 8.64e7)</formula>
+      <argument type='datetime'/>
+    </function>
+    <function group='cast' name='DATE' return-type='date'>
+      <formula>DATE_ADD('DAY', %1, DATE '1900-01-01')</formula>
+      <argument type='int'/>
+    </function>
+    <function group='cast' name='DATE' return-type='date'>
+      <formula>DATE_ADD('DAY', CAST(FLOOR(%1) AS BIGINT), DATE '1900-01-01')</formula>
+      <argument type='real'/>
+    </function>
+    <function group='cast' name='DATETIME' return-type='datetime'>
+      <formula>DATE_ADD('DAY', %1, TIMESTAMP '1900-01-01 00:00:00')</formula>
+      <argument type='int'/>
+    </function>
+    <function group='cast' name='DATETIME' return-type='datetime'>
+      <formula>DATE_ADD('MILLISECOND', CAST(ROUND(%1 * 8.64e7) AS BIGINT), TIMESTAMP '1900-01-01 00:00:00')</formula>
+      <argument type='real'/>
     </function>
   </function-map>
 </dialect>
