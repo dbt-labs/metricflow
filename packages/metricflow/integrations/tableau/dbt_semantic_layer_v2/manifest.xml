@@ -1,7 +1,7 @@
 <?xml version='1.0' encoding='utf-8' ?>
 
 <!-- The class names the connector in every workbook that uses it, so it never changes. -->
-<connector-plugin class='dbt_semantic_layer_v2' superclass='jdbc' plugin-version='0.0.1' name='dbt Semantic Layer v2' version='18.1' min-version-tableau='2020.4'>
+<connector-plugin class='dbt_semantic_layer_v2' superclass='jdbc' plugin-version='0.0.1' name='dbt Semantic Layer v2' version='18.1' min-version-tableau='2024.2'>
   <vendor-information>
     <company name="dbt Labs"/>
     <support-link url="https://github.com/dbt-labs/metricflow"/>
