@@ -12,10 +12,10 @@
 - `dbtsl get-objects ID...`: prints the semantic layer's objects by id, as JSON.
 - `dbtsl docs [PAGE]`: prints MetricFlow's docs, as Markdown, for AI agents: with no page, the
   pages it has; with `--all`, every page.
-- `dbtsl eval-platform [--eval NAME...] [--wait]`: runs the project's eval files, as they are in the
-  checkout, on dbt platform, through the Semantic Layer's MetricFlow server, and prints the run's
-  page; with `--wait`, also its results. The account, project and token are found as `dbtsl config`
-  finds them.
+- `dbtsl eval-platform [--env NAME] [--eval NAME...] [--wait]`: runs the project's eval files, as
+  they are in the checkout, on dbt platform, through the Semantic Layer's MetricFlow server, on the
+  dbt environment linked to the environment, and prints the run's page; with `--wait`, also its
+  results. The account and token are found as `dbtsl config` finds them.
 - `dbtsl config profiles|logins|mappings|grants|environments|status`: sets up the dbt Cloud
   account's Semantic Layer for the project to publish to (see `dbt_metricflow_sql.sl_config`).
 
@@ -222,8 +222,9 @@ def _parser() -> argparse.ArgumentParser:
         help="run the project's evals on dbt platform, as they are in this checkout",
         description=(
             "Runs the project's eval files, as they are in this checkout, on dbt platform, and"
-            " prints the run's page. The agents query the project's production environment. Needs"
-            " a personal access token or dbt OAuth token with write access to the project."
+            " prints the run's page. The agents query the dbt environment linked to the"
+            " environment (`dbtsl config environments link`). Needs a personal access token or dbt"
+            " OAuth token with write access to that dbt environment's project."
         ),
     )
     remote.add_argument(
@@ -246,17 +247,13 @@ def _parser() -> argparse.ArgumentParser:
         metavar="SECONDS",
         help=f"with --wait, how long to wait before giving up (default: {_WAIT_SECONDS})",
     )
+    remote.add_argument(
+        "--env",
+        metavar="NAME",
+        help="the environment to run the evals on (default: the one the project publishes to)",
+    )
     remote.add_argument("--account-host", metavar="HOST", help="default: dbt_cloud.yml's")
     remote.add_argument("--account-id", metavar="ID", help="default: dbt_cloud.yml's")
-    remote.add_argument(
-        "--project-id",
-        type=_positive_int,
-        metavar="ID",
-        help=(
-            "default: `DBT_CLOUD_PROJECT_ID`, else `dbt-cloud: project-id` in `dbt_project.yml`,"
-            " else dbt_cloud.yml's"
-        ),
-    )
     _add_dbt_options(remote, _DBT_OPTIONS)
     sl_config.add_parser(commands, _add_dbt_options)
     return parser
@@ -541,12 +538,10 @@ def _eval_platform(args: argparse.Namespace) -> int:
     manifest, config = parsed
     try:
         account = plugin.dbt_cloud_account(config, args.account_host, args.account_id)
-        project_id = args.project_id or plugin.dbt_cloud_project_id(config)
-        if project_id is None:
+        environment = args.env if args.env is not None else plugin.publish_environment(config)
+        if not environment:
             raise MetricFlowError(
-                "no dbt Cloud project: pass `--project-id`, set `DBT_CLOUD_PROJECT_ID` or"
-                f" `dbt-cloud: project-id` in `dbt_project.yml`, or an active project in"
-                f" {plugin.DBT_CLOUD_CONFIG}"
+                "no environment: pass `--env`, the environment to run the evals on"
             )
         if not account.semantic_layer_headers:
             raise MetricFlowError(
@@ -561,20 +556,20 @@ def _eval_platform(args: argparse.Namespace) -> int:
             raise MetricFlowError("the project has no evals: no properties file has `evals:`")
         run = client.start_eval_run(
             account.semantic_layer_url,
-            project_id,
+            environment,
             account.semantic_layer_headers,
             evals,
             args.eval_names,
         )
         print(f"Started eval run {_printable(run.run_id)}: {_printable(', '.join(run.evals))}")
         print(
-            f"{account.api_url}/context-layer/{account.account_id}/projects/{project_id}"
+            f"{account.api_url}/context-layer/{account.account_id}"
             f"/evals/runs/{urllib.parse.quote(run.run_id, safe='')}",
             flush=True,
         )
         if not args.wait:
             return 0
-        report = _wait_for_run(account, project_id, run.run_id, args.timeout)
+        report = _wait_for_run(account, run.run_id, args.timeout)
         if report is None:
             print(
                 f"Stopped waiting after {args.timeout} seconds; the run goes on: see its page above.",
@@ -595,7 +590,7 @@ def _eval_platform(args: argparse.Namespace) -> int:
 
 
 def _wait_for_run(
-    account: plugin.DbtCloudAccount, project_id: int, run_id: str, timeout: int
+    account: plugin.DbtCloudAccount, run_id: str, timeout: int
 ) -> dict[str, Any] | None:
     """
     The run's report once it ends, or None if it's still running after `timeout` seconds. A read
@@ -607,7 +602,7 @@ def _wait_for_run(
     while True:
         try:
             report = client.eval_run(
-                account.semantic_layer_url, project_id, account.semantic_layer_headers, run_id
+                account.semantic_layer_url, account.semantic_layer_headers, run_id
             )
         except MetricFlowError:
             failures += 1

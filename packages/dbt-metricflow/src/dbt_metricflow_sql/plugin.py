@@ -910,21 +910,6 @@ def dbt_cloud_account(
     )
 
 
-def dbt_cloud_project_id(config: Project) -> int | None:
-    """
-    The dbt Cloud project's id (see `_project_id`), else the active project of `DBT_CLOUD_CONFIG`,
-    if there's the file; None if neither names one.
-    """
-    project_id = _project_id(config)
-    if project_id is None and DBT_CLOUD_CONFIG.exists():
-        project_id = str(_dbt_cloud_entry(config).get(PROJECT_ID_KEY) or "").strip()
-        if not re.fullmatch(r"[0-9]+", project_id) or int(project_id) == 0:
-            raise MetricFlowError(
-                f"{DBT_CLOUD_CONFIG}'s `{PROJECT_ID_KEY}` must be a positive integer"
-            )
-    return None if project_id is None else int(project_id)
-
-
 def publish_environment(config: Project) -> str | None:
     """The MetricFlow environment the project publishes to (see `_environment`)."""
     return _environment(config)

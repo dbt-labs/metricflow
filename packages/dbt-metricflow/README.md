@@ -385,8 +385,10 @@ Wizard runs each agent's model on its own sign-ins (`dbt-wizard providers`, or `
 for `dbt/` models), read-only: dbt declines every change it asks to make. It prints why each eval
 didn't pass, writes every trial to `target/eval_trials.jsonl`, and exits non-zero when any eval fails or couldn't be graded.
 
-`dbtsl eval-platform [--eval NAME]... [--wait]` runs the project's eval files, as they are in the
-checkout, on dbt platform, and prints the run's page. With `--wait`, it also waits for the run to
-end (an hour at most, or `--timeout SECONDS`), prints each case's result, and exits non-zero unless
-the run passed. It sends the files to the Semantic Layer's MetricFlow server, as a publish does, and
-finds the account, project and token as `dbtsl config` does.
+`dbtsl eval-platform [--env NAME] [--eval NAME]... [--wait]` runs the project's eval files, as they
+are in the checkout, on dbt platform, and prints the run's page. `--env` names the environment, by
+default the one the project publishes to. The agents query the one dbt environment linked to it
+(`dbtsl config environments link`), so an environment with no link, or several, is refused. With
+`--wait`, it also waits for the run to end (an hour at most, or `--timeout SECONDS`), prints each
+case's result, and exits non-zero unless the run passed. It sends the files to the Semantic Layer's
+MetricFlow server, as a publish does, and finds the account and token as `dbtsl config` does.

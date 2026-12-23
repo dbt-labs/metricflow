@@ -155,16 +155,19 @@ class EvalRun:
 
 def start_eval_run(
     url: str,
-    project_id: int,
+    environment: str,
     headers: Mapping[str, str],
     evals: Mapping[str, Any],
     eval_names: Sequence[str] = (),
 ) -> EvalRun:
     """
     Starts a run of `evals`, an eval file in dbt v2's layout, on dbt platform: only `eval_names`, if
-    given. The MetricFlow server at `url` takes the account from the token.
+    given. The MetricFlow server at `url` takes the account from the token and runs the evals on
+    the dbt environment linked to `environment`.
     """
-    query = urllib.parse.urlencode([("project_id", project_id), *(("eval", n) for n in eval_names)])
+    query = urllib.parse.urlencode(
+        [("environment", environment), *(("eval", n) for n in eval_names)]
+    )
     response = _request(
         url,
         "POST",
@@ -179,13 +182,12 @@ def start_eval_run(
         raise MetricFlowError(f"unexpected answer starting an eval run: {response}") from None
 
 
-def eval_run(url: str, project_id: int, headers: Mapping[str, str], run_id: str) -> dict[str, Any]:
+def eval_run(url: str, headers: Mapping[str, str], run_id: str) -> dict[str, Any]:
     """An eval run's status and, once it ends, its results, from the MetricFlow server at `url`."""
-    query = urllib.parse.urlencode([("project_id", project_id)])
     response = _request(
         url,
         "GET",
-        f"/api/v1/evals/runs/{urllib.parse.quote(run_id, safe='')}?{query}",
+        f"/api/v1/evals/runs/{urllib.parse.quote(run_id, safe='')}",
         headers=headers,
     ).body
     if type(response) is not dict or not isinstance(response.get("status"), str):

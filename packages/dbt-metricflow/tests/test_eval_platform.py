@@ -16,7 +16,7 @@ plugin = pytest.importorskip("dbt_metricflow_sql.plugin")
 cli = pytest.importorskip("dbt_metricflow_sql.cli")
 
 TOKEN = "dbtc_token_secret"
-RUNS = "/api/v1/evals/runs?project_id=7"
+RUNS = "/api/v1/evals/runs?environment=prod"
 STARTED = (201, {"run_id": "0123456789ab", "evals": ["order_counts", "revenue"]})
 RUNNING = {"run_id": "0123456789ab", "status": "running", "cases_done": 1, "cases_total": 2}
 PASSED = {
@@ -79,8 +79,8 @@ def test_sends_the_checkouts_eval_files_as_one_and_prints_the_runs_page(
         capsys,
         project,
         [STARTED],
-        "--project-id",
-        "7",
+        "--env",
+        "prod",
         "--eval",
         "order_counts",
         "--eval",
@@ -98,7 +98,7 @@ def test_sends_the_checkouts_eval_files_as_one_and_prints_the_runs_page(
     assert {"analyst", "modeled"} <= {agent["name"] for agent in sent["agents"]}
     assert {"order_counts", "revenue"} <= {item["name"] for item in sent["evals"]}
     assert out.splitlines()[0] == "Started eval run 0123456789ab: order_counts, revenue"
-    assert out.splitlines()[1].endswith("/context-layer/42/projects/7/evals/runs/0123456789ab")
+    assert out.splitlines()[1].endswith("/context-layer/42/evals/runs/0123456789ab")
 
 
 def test_an_edited_eval_file_is_sent_as_it_is_now(
@@ -109,7 +109,7 @@ def test_an_edited_eval_file_is_sent_as_it_is_now(
         rubric.read_text().replace("evals:", "evals:\n  - name: just_added\n    cases: []", 1)
     )
 
-    _, _, _, [request] = _run(capsys, project, [STARTED], "--project-id", "7")
+    _, _, _, [request] = _run(capsys, project, [STARTED], "--env", "prod")
 
     assert "just_added" in {item["name"] for item in request["body"]["evals"]}
 
@@ -118,12 +118,12 @@ def test_wait_reads_the_run_until_it_ends_and_prints_its_results(
     capsys: pytest.CaptureFixture[str], project: Path
 ) -> None:
     code, out, err, requests = _run(
-        capsys, project, [STARTED, RUNNING, RUNNING, PASSED], "--project-id", "7", "--wait"
+        capsys, project, [STARTED, RUNNING, RUNNING, PASSED], "--env", "prod", "--wait"
     )
 
     assert code == 0
     assert [(r["method"], r["path"]) for r in requests[1:]] == [
-        ("GET", "/api/v1/evals/runs/0123456789ab?project_id=7")
+        ("GET", "/api/v1/evals/runs/0123456789ab")
     ] * 3
     assert err == "1/2 cases done\n"
     assert out.splitlines()[2:] == [
@@ -139,7 +139,7 @@ def test_wait_reads_again_after_a_failed_read(
     failed = (502, {"message": "the dbt evals API failed"})
 
     code, _, _, requests = _run(
-        capsys, project, [STARTED, failed, failed, PASSED], "--project-id", "7", "--wait"
+        capsys, project, [STARTED, failed, failed, PASSED], "--env", "prod", "--wait"
     )
 
     assert code == 0
@@ -152,7 +152,7 @@ def test_wait_stops_after_three_failed_reads_in_a_row(
     failed = (502, {"message": "the dbt evals API failed"})
 
     code, _, err, requests = _run(
-        capsys, project, [STARTED, failed, failed, failed], "--project-id", "7", "--wait"
+        capsys, project, [STARTED, failed, failed, failed], "--env", "prod", "--wait"
     )
 
     assert code == 1
@@ -165,7 +165,7 @@ def test_wait_reports_an_unexpected_report_without_a_traceback(
 ) -> None:
     ended = {"run_id": "0123456789ab", "status": "passed", "cases": [{"eval": "e"}]}
 
-    code, _, err, _ = _run(capsys, project, [STARTED, ended], "--project-id", "7", "--wait")
+    code, _, err, _ = _run(capsys, project, [STARTED, ended], "--env", "prod", "--wait")
 
     assert code == 1
     assert err.startswith("MetricFlow: unexpected eval run report")
@@ -177,7 +177,7 @@ def test_wait_exits_non_zero_unless_the_run_passed(
 ) -> None:
     ended = {"run_id": "0123456789ab", "status": status, "error": "no gateway"}
 
-    code, out, _, _ = _run(capsys, project, [STARTED, ended], "--project-id", "7", "--wait")
+    code, out, _, _ = _run(capsys, project, [STARTED, ended], "--env", "prod", "--wait")
 
     assert code == 1
     assert out.splitlines()[2:] == [f"Eval run 0123456789ab: {status}", "error: no gateway"]
@@ -193,8 +193,8 @@ def test_wait_gives_up_after_its_timeout_and_leaves_the_run_going(
         capsys,
         project,
         [STARTED, RUNNING, RUNNING],
-        "--project-id",
-        "7",
+        "--env",
+        "prod",
         "--wait",
         "--timeout",
         "1",
@@ -205,7 +205,7 @@ def test_wait_gives_up_after_its_timeout_and_leaves_the_run_going(
     assert err.endswith("Stopped waiting after 1 seconds; the run goes on: see its page above.\n")
 
 
-def test_the_account_project_and_token_come_from_dbt_cloud_yml(
+def test_the_account_and_token_come_from_dbt_cloud_yml(
     capsys: pytest.CaptureFixture[str],
     project: Path,
     tmp_path: Path,
@@ -224,7 +224,15 @@ def test_the_account_project_and_token_come_from_dbt_cloud_yml(
             f"    account-host: ab123.us1.dbt.com\n    token-value: file_{TOKEN}\n"
         )
         code = cli.main(
-            ["eval-platform", "--project-dir", str(project), "--profiles-dir", str(project)]
+            [
+                "eval-platform",
+                "--env",
+                "prod",
+                "--project-dir",
+                str(project),
+                "--profiles-dir",
+                str(project),
+            ]
         )
 
     assert code == 0
@@ -238,7 +246,7 @@ def test_the_apis_reason_is_printed_when_it_refuses(
 ) -> None:
     refused = (422, {"detail": "The file has no evals"})
 
-    code, _, err, _ = _run(capsys, project, [refused], "--project-id", "7")
+    code, _, err, _ = _run(capsys, project, [refused], "--env", "prod")
 
     assert code == 1
     assert err == "MetricFlow: The file has no evals\n"
@@ -249,7 +257,7 @@ def test_the_servers_control_characters_are_not_printed(
 ) -> None:
     started = (201, {"run_id": "run\x1b]8;;https://evil.example\x07", "evals": ["a\x1b[2Jb"]})
 
-    code, out, _, _ = _run(capsys, project, [started], "--project-id", "7")
+    code, out, _, _ = _run(capsys, project, [started], "--env", "prod")
 
     assert code == 0
     assert "\x1b" not in out
@@ -265,33 +273,41 @@ def test_a_project_without_evals_sends_nothing(
     monkeypatch.setattr(plugin, "DBT_CLOUD_CONFIG", tmp_path / "no-dbt-cloud" / "dbt_cloud.yml")
     shop = copy_project("shop", tmp_path, monkeypatch)
 
-    code, _, err, requests = _run(capsys, shop, [], "--project-id", "7")
+    code, _, err, requests = _run(capsys, shop, [], "--env", "prod")
 
     assert code == 1
     assert "the project has no evals" in err
     assert requests == []
 
 
-def test_without_a_project_nothing_is_sent(
+def test_the_environment_defaults_to_the_one_the_project_publishes_to(
     capsys: pytest.CaptureFixture[str], project: Path
 ) -> None:
-    code, _, err, requests = _run(capsys, project, [])
+    code, _, _, [request] = _run(capsys, project, [STARTED])
+
+    assert code == 0
+    assert request["path"] == "/api/v1/evals/runs?environment=main"
+
+
+def test_without_an_environment_nothing_is_sent(
+    capsys: pytest.CaptureFixture[str], project: Path
+) -> None:
+    code, _, err, requests = _run(capsys, project, [], "--env", "")
 
     assert code == 1
-    assert "pass `--project-id`" in err
+    assert "pass `--env`" in err
     assert requests == []
 
 
-def test_a_bad_project_id_fails_eval_platform_but_not_config(
+def test_a_bad_project_id_fails_neither_eval_platform_nor_config(
     capsys: pytest.CaptureFixture[str], project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv(plugin.PROJECT_ID_ENV, "abc")
 
-    code, _, err, requests = _run(capsys, project, [])
+    code, _, _, [request] = _run(capsys, project, [STARTED], "--env", "prod")
 
-    assert code == 1
-    assert "must be a dbt Cloud project's id" in err
-    assert requests == []
+    assert code == 0
+    assert request["path"] == RUNS
     url = "https://ab123.us1.dbt.com"
     config = cli._load_project_config(_dbt_args(project, url))  # noqa: SLF001
     assert plugin.dbt_cloud_account(config, url, "42").account_id == 42
@@ -300,7 +316,7 @@ def test_a_bad_project_id_fails_eval_platform_but_not_config(
 def test_an_unexpected_answer_is_an_error_not_a_traceback(
     capsys: pytest.CaptureFixture[str], project: Path
 ) -> None:
-    code, _, err, _ = _run(capsys, project, [(201, {"status": "ok"})], "--project-id", "7")
+    code, _, err, _ = _run(capsys, project, [(201, {"status": "ok"})], "--env", "prod")
 
     assert code == 1
     assert err.startswith("MetricFlow: unexpected answer starting an eval run")
