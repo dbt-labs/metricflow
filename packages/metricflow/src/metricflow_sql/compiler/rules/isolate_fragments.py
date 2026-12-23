@@ -39,6 +39,9 @@ def isolate_fragments(expression: exp.Expr) -> exp.Expr:
     like the original. The DISTINCT of a select that does not aggregate becomes
     its GROUP BY instead. An ORDER BY WITH FILL is written in both: the fragment
     fills, and the outer select sorts.
+
+    A window with PARTITION BY EXCLUDING partitions by the GROUP BY, so it's always the fragment's,
+    wherever it's written. It runs before the HAVING, as a calculation's window does.
     """
     next_alias = name_sequence("_f_")
 
@@ -97,16 +100,22 @@ def _isolate(select: exp.Select, scope: Scope, fragment_alias: exp.Identifier) -
     taken: set[str] = set()
     inner_columns: dict[tuple[exp.Expr, bool], exp.Identifier] = {}
     outer_projections = []
+    # What an ORDER BY's aliases name.
+    aliased = {p.args["alias"]: p.this.copy() for p in select.expressions}
     # HAVING becomes the outer select's WHERE, which runs before the outer select's windows and
     # after the fragment's: a projection with a window moves to the outer select, so the window
-    # runs over the groups HAVING keeps.
+    # runs over the groups HAVING keeps. One that excludes GROUP BY keys can't leave them.
     windowed: list[exp.Expr] = []
     having = select.args.get("having") is not None
 
     # Deduplicate projection names, so that they can be unambiguously referenced from outer scopes
     for projection in list(select.expressions):
         name = projection.args["alias"]
-        if having and find_in_scope(projection.this, exp.Window):
+        if (
+            having
+            and find_in_scope(projection.this, exp.Window)
+            and not any(map(_excludes, walk_in_scope(projection.this)))
+        ):
             reserve_name(name, taken)
             projection.pop()
             windowed.append(projection.this)
@@ -125,7 +134,13 @@ def _isolate(select: exp.Select, scope: Scope, fragment_alias: exp.Identifier) -
     fragment_order = order.copy() if order is not None and filled else None
 
     _rewrite_for_outer(
-        [*clauses.values(), *windowed], select, scope, fragment_alias, inner_columns, taken
+        [*clauses.values(), *windowed],
+        select,
+        scope,
+        fragment_alias,
+        inner_columns,
+        taken,
+        aliased,
     )
 
     for arg, clause in clauses.items():
@@ -134,6 +149,11 @@ def _isolate(select: exp.Select, scope: Scope, fragment_alias: exp.Identifier) -
             outer.where(clause.this, copy=False)
         else:
             outer.set(arg, clause)
+    qualify = outer.args.get("qualify")
+    if qualify is not None and find_in_scope(outer, exp.Window) is None:
+        # The fragment computes its windows, and a QUALIFY needs one.
+        outer.set("qualify", None)
+        outer.where(qualify.this, copy=False)
     if fragment_order is not None:
         select.set("order", fragment_order)
         for ordered in clauses["order"].expressions:
@@ -156,11 +176,12 @@ def _rewrite_for_outer(
     fragment_alias: exp.Identifier,
     inner_columns: dict[tuple[exp.Expr, bool], exp.Identifier],
     taken: set[str],
+    aliased: dict[exp.Identifier, exp.Expr],
 ) -> None:
     """
     Rewrites the clauses, and the projections that move with them, in place to read what the
     select computes through its derived table, projecting from the select whatever it does not
-    project yet.
+    project yet. `aliased` has the select's projections by alias.
     """
     local_columns = {id(column) for column in scope.local_columns}
     scope_columns = {id(column) for column in scope.columns}
@@ -202,6 +223,13 @@ def _rewrite_for_outer(
         select.select(exp.Alias(this=node, alias=identifier.copy()), copy=False)
 
     def move(node: exp.Expr, nested: bool) -> None:
+        if not nested and _excludes(node):
+            for column in list(find_all_in_scope(node, exp.Column)):
+                if not column.table and column.this in aliased:
+                    column.replace(aliased[column.this].copy())
+            project(node)
+            return
+
         root = node
         while isinstance(root, exp.Dot):
             root = root.this
@@ -220,6 +248,13 @@ def _rewrite_for_outer(
 
     for clause in clauses:
         move(clause, nested=False)
+
+
+def _excludes(node: exp.Expr) -> bool:
+    """Whether node is a window with PARTITION BY EXCLUDING."""
+    return isinstance(node, exp.Window) and any(
+        isinstance(key, exp.PartitionByExcluding) for key in node.args.get("partition_by") or []
+    )
 
 
 def _key(node: exp.Expr) -> tuple[exp.Expr, bool]:

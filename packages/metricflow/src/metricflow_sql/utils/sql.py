@@ -354,6 +354,7 @@ def group_all_keys(select: exp.Select) -> tuple[int, ...]:
         i
         for i, projection in enumerate(select.expressions)
         if not projection_has_aggregate(projection)
+        and find_in_scope(projection, exp.Window) is None
         and any(id(node) in columns for node in projection.walk())
     )
 
