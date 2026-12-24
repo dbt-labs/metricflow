@@ -1,0 +1,9 @@
+version: 2
+
+agents:
+  - name: analyst
+    type: base
+    ai_model: "{{ var('model', 'openai/gpt-5-mini') }}"
+    max_tokens: "{{ var('max_tokens', 1000) }}"
+    # Rendered when an eval runs, not as it's read.
+    instructions: "{{ doc('revenue_basis') }} Orders are in {{ ref('orders') }}; {{ no_such_macro() }}"

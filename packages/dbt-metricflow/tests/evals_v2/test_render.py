@@ -8,9 +8,11 @@ import pytest
 
 # dbt is only installed in the plugin's own environment: `task mfsql:test-dbt`.
 pytest.importorskip("dbt.cli.main")
+import yaml
 from dbt_common.exceptions import DbtRuntimeError
 
 from dbt_metricflow_sql.evals_v2._render import Renderer
+from dbt_metricflow_sql.evals_v2.parse import Entry, PackageEntries, parse_package
 
 ROOT = "eval_render"
 
@@ -81,3 +83,71 @@ def test_what_does_not_render_raises_dbts_error(renderer: Renderer) -> None:
     # A template that doesn't parse renders as text, which reports it.
     with pytest.raises(DbtRuntimeError):
         renderer.render_value("{{ 1 +* }}", ROOT)
+
+
+def _entries(text: str) -> PackageEntries:
+    document = yaml.safe_load(text)
+    agents = tuple(
+        Entry(item["name"], "models/a.yml", item, None, ("agents", i))
+        for i, item in enumerate(document.get("agents", []))
+    )
+    evals = tuple(
+        Entry(item["name"], "models/a.yml", item, None, ("evals", i))
+        for i, item in enumerate(document.get("evals", []))
+    )
+    return PackageEntries(ROOT, agents, evals)
+
+
+def _eval(config: str) -> str:
+    return f"""
+agents:
+  - {{name: a, type: base, ai_model: openai/gpt-5-mini}}
+evals:
+  - name: e
+    config:
+      {config}
+    cases:
+      - name: c
+        question: q
+        assertions:
+          - {{name: one_row, type: data_test, sql: "select 1"}}
+"""
+
+
+def test_a_typed_value_is_read_as_its_type(renderer: Renderer) -> None:
+    evals, diagnostics = parse_package(
+        _entries(_eval("trials: \"{{ var('trials', 3) }}\"")), renderer
+    )
+    assert diagnostics == []
+    assert evals[0].eval.cases[0].trials == 3
+
+
+def test_a_rendered_null_in_an_optional_field_is_absent(renderer: Renderer) -> None:
+    """`{{ var('trials', none) }}` with the var unset leaves `trials` out, as v2's `Option` does."""
+    evals, diagnostics = parse_package(
+        _entries(_eval("trials: \"{{ var('no_such_var', none) }}\"")), renderer
+    )
+    assert diagnostics == []
+    assert evals[0].eval.cases[0].trials == 1
+
+
+def test_a_var_holding_a_quoted_number_is_the_same_type_error_as_a_literal(
+    renderer: Renderer,
+) -> None:
+    evals, diagnostics = parse_package(
+        _entries(_eval("trials: \"{{ var('quoted_number') }}\"")), renderer
+    )
+    assert evals == []
+    assert [d.message for d in diagnostics] == [
+        "config.trials: expected a whole number of at least 1, got '3'"
+    ]
+    _, literal = parse_package(_entries(_eval('trials: "3"')), renderer)
+    assert [d.message for d in literal] == [d.message for d in diagnostics]
+
+
+def test_a_render_error_is_a_diagnostic_and_drops_the_entry(renderer: Renderer) -> None:
+    evals, diagnostics = parse_package(_entries(_eval('tags: "{{ no_such_macro() }}"')), renderer)
+    assert evals == []
+    assert len(diagnostics) == 1
+    assert diagnostics[0].level == "error"
+    assert "no_such_macro" in diagnostics[0].message

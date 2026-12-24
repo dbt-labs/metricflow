@@ -1,0 +1,12 @@
+version: 2
+
+evals:
+  # A second eval named `fine`, in another properties file.
+  - name: fine
+    cases:
+      - name: again
+        question: Again?
+        assertions:
+          - name: one_row
+            type: data_test
+            sql: select 1

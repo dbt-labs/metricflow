@@ -1,0 +1,75 @@
+version: 2
+
+evals:
+  # Valid, except for a `ref()` to a model that doesn't exist.
+  - name: missing_model
+    cases:
+      - name: count
+        question: How many orders are there?
+        assertions:
+          - name: one_row
+            type: data_test
+            sql: select 1 from {{ this }} having count(*) <> 1
+          - name: judged
+            type: llm_judge
+            model: openai/gpt-5-mini
+            rubric: Counts the rows in {{ ref('no_such_model') }}.
+
+  # An eval names its agents under `config:`, so `agents` here is a key nothing reads.
+  - name: names_agents
+    agents: [nobody]
+    cases:
+      - name: count
+        question: How many orders are there?
+        assertions:
+          - name: one_row
+            type: data_test
+            sql: select 1 from {{ this }} having count(*) <> 1
+
+  # An eval's `config.agents` names agents of its package.
+  - name: unknown_agent
+    config:
+      agents: [analyst, nobody]
+    cases:
+      - name: count
+        question: How many orders are there?
+        assertions:
+          - name: one_row
+            type: data_test
+            sql: select 1 from {{ this }} having count(*) <> 1
+
+  - name: bad_assertions
+    cases:
+      - name: count
+        question: How many orders are there?
+        assertions:
+          - name: regex
+            type: regex
+            pattern: "\\d+"
+          - name: classes
+            type: classifier
+            given:
+              instructions: Which count?
+              classes:
+                three: Three.
+            expect: four
+            model: jev-latest
+
+  # Keys nothing reads are reported as in any properties file.
+  - name: typo
+    cases:
+      - name: count
+        question: How many orders are there?
+        asertions: []
+
+  # The only valid eval: it gets a node.
+  - name: fine
+    cases:
+      - name: count
+        question: How many orders are there?
+        assertions:
+          - name: one_row
+            type: data_test
+            sql: |
+              select 1 from {{ this }}
+              where n <> (select count(*) from {{ ref('orders') }})

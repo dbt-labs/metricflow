@@ -50,6 +50,16 @@ def number_text(number: float) -> str:
     return text[: -len(".0")] if text.endswith(".0") else text
 
 
+def debug(text: str) -> str:
+    """`text` quoted as Rust's `{:?}` quotes it."""
+    escapes = {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\r": "\\r", "\t": "\\t", "\0": "\\0"}
+    quoted = (
+        escapes.get(char) or (char if char.isprintable() else f"\\u{{{ord(char):x}}}")
+        for char in text
+    )
+    return '"' + "".join(quoted) + '"'
+
+
 # A `u64`'s bounds.
 _U64_MAX = 2**64 - 1
 

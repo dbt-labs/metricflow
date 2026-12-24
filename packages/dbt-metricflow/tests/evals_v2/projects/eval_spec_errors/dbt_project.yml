@@ -1,0 +1,9 @@
+name: 'eval_spec_errors'
+config-version: 2
+version: '0.1'
+profile: 'eval_spec_errors'
+model-paths: ["models"]
+
+flags:
+  beta_features:
+    evals: true

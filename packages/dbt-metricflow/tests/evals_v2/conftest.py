@@ -30,3 +30,8 @@ def parsed_project(name: str, tmp_path: Any, env: dict[str, str] | None = None) 
 def render_project(tmp_path_factory: pytest.TempPathFactory) -> Any:
     env = {"EVAL_RENDER_QUESTION": "from env", "EVAL_RENDER_SET": "from env"}
     return parsed_project("evals_v2/projects/eval_render", tmp_path_factory.mktemp("render"), env)
+
+
+@pytest.fixture(scope="module")
+def spec_errors_project(tmp_path_factory: pytest.TempPathFactory) -> Any:
+    return parsed_project("evals_v2/projects/eval_spec_errors", tmp_path_factory.mktemp("errors"))

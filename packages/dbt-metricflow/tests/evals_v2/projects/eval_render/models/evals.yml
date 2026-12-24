@@ -1,0 +1,36 @@
+version: 2
+
+evals:
+  - name: rendered
+    description: "{{ doc('revenue_basis') }}"
+    config:
+      trials: "{{ var('trials', 3) }}"
+      tags: "{{ var('list_var') }}"
+    cases:
+      - name: count
+        question: "{{ var('question') }}? {{ shout('please') }}"
+        assertions:
+          # `sql`, `arguments` and `rubric` stay as written, so what doesn't render is no error.
+          - name: one_row
+            type: data_test
+            sql: select 1 from {{ this }} where {{ env_var('NOT_SET_ANYWHERE') }}
+          - name: judged
+            type: llm_judge
+            model: openai/gpt-5-mini
+            rubric: "{{ no_such_macro() }} is kept"
+          - type: data_test
+            test: accepted_values
+            arguments:
+              values: ["{{ var('question') }}", b]
+      - name: from_env
+        question: "{{ env_var('EVAL_RENDER_QUESTION') }}"
+        assertions:
+          - name: one_row
+            type: data_test
+            sql: select 1
+      - name: root_macro
+        question: "{{ who() }}"
+        assertions:
+          - name: one_row
+            type: data_test
+            sql: select 1
