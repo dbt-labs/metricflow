@@ -54,6 +54,17 @@
       <formula>(CASE WHEN %1 &gt;= 0 THEN RPAD('', %1, ' ') END)</formula>
       <argument type='int'/>
     </function>
+    <!-- The Presto dialect casts the digits to BIGINT, and Trino's ROUND takes an INTEGER. -->
+    <function group='numeric' name='ROUND' return-type='real'>
+      <formula>ROUND(%1, CAST(%2 AS INTEGER))</formula>
+      <argument type='real'/>
+      <argument type='int'/>
+    </function>
+    <function group='numeric' name='ROUND' return-type='real'>
+      <formula>ROUND(%1, CAST(%2 AS INTEGER))</formula>
+      <argument type='real'/>
+      <argument type='real'/>
+    </function>
 
     <!-- The Presto dialect writes TO_UTF8, which gives bytes. Trino's CODEPOINT takes exactly one
          character, so an empty string is NULL. -->
@@ -108,5 +119,21 @@
       <formula>DATE_ADD('MILLISECOND', CAST(ROUND(%1 * 8.64e7) AS BIGINT), TIMESTAMP '1900-01-01 00:00:00')</formula>
       <argument type='real'/>
     </function>
+    <!-- Trino's CAST fails on a string that isn't a timestamp, where Tableau gives NULL. -->
+    <function group='cast' name='DATETIME' return-type='datetime'>
+      <formula>TRY_CAST(%1 AS TIMESTAMP)</formula>
+      <argument type='str'/>
+    </function>
+
+    <!-- Tableau splits from the right only with a native split function; reversing the strings
+         turns it into a split from the left. -->
+    <native-split-function>
+      <formula part='left'>SPLIT_PART(%1, %2, %3)</formula>
+      <formula part='right'>REVERSE(SPLIT_PART(REVERSE(%1), REVERSE(%2), %3 * -1))</formula>
+    </native-split-function>
   </function-map>
+  <!-- Trino sorts NULLs last in ascending order; Tableau sorts them first. -->
+  <sql-format>
+    <format-order-by value='Nulls'/>
+  </sql-format>
 </dialect>
