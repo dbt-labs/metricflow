@@ -70,6 +70,22 @@ def _fail(dialect: DialectType, message: str, expr: exp.Expr | None = None) -> N
     raise ValueError(message)
 
 
+def _requested_groups(select: exp.Select) -> list[tuple[exp.Expr, ...]]:
+    group = select.args.get("group")
+    if group is None:
+        return [()]
+    if group.args.get("all") and not group.expressions:
+        return [tuple(select.expressions[i].unalias() for i in group_all_keys(select))]
+    return normalize_group(group)
+
+
+def resolve_window_exclusions(select: exp.Select, projections: list[exp.Expr]) -> None:
+    """Resolve exclusions against the grouping of the select the windows came from."""
+    exclusions, _ = _find_per(projections)
+    if exclusions:
+        _resolve_partition_by_excluding(exclusions, _requested_groups(select), dialect=None)
+
+
 def expand_select(select: exp.Select, dialect: DialectType = None) -> tuple[exp.Select, exp.Select]:
     """
     Expands the select's PERs. Returns the select that groups, the one inside when its filter
@@ -97,14 +113,7 @@ def expand_select(select: exp.Select, dialect: DialectType = None) -> tuple[exp.
         rows.meta[_NEEDS] = needs
         return rows
 
-    group = select.args.get("group")
-    groups: list[tuple[exp.Expr, ...]]
-    if group is None:
-        groups = [()]
-    elif group.args.get("all") and not group.expressions:
-        groups = [tuple(select.expressions[i].unalias() for i in group_all_keys(select))]
-    else:
-        groups = normalize_group(group)
+    groups = _requested_groups(select)
     # A split leaves them on the select around the inner one.
     needs = select.meta.get(_NEEDS, {})
     inner = _filter_after_windows(select, exclusions, groups, dialect)
