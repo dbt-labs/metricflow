@@ -159,3 +159,35 @@ def test_a_call_s_arguments_are_not_taken_from_text_or_a_comment_before_it(templ
 )
 def test_a_call_in_text_or_a_comment_is_not_found(template: str, expected: list[Found]) -> None:
     assert _found(template, RUBRIC_CALLS) == expected
+
+
+@pytest.mark.parametrize(
+    ("template", "expected"),
+    [
+        (
+            "Compare {{ ref(var('m', 'orders')) }} with {{ ref('orders', version=2) }}",
+            [("ref", ("orders",), {"version": 2})],
+        ),
+        (
+            "{{ ref('orders') }}\n{{ ref(x, 'orders') }}{{ ref('orders', v=3) }}",
+            [("ref", ("orders",), {}), ("ref", ("orders",), {"v": 3})],
+        ),
+    ],
+)
+def test_a_call_that_is_left_out_does_not_hide_a_later_one(
+    template: str, expected: list[Found]
+) -> None:
+    assert _found(template, RUBRIC_CALLS) == expected
+
+
+@pytest.mark.parametrize(
+    ("template", "expected"),
+    [
+        ("{{ ref('a') if ref(var('a')) else '' }}", [("ref", ("a",), {})]),
+        ("{{ ref('a', v=2) if ref(var('x')) }}", [("ref", ("a",), {"v": 2})]),
+    ],
+)
+def test_an_inline_ifs_test_is_left_out_when_it_is_not_a_reference(
+    template: str, expected: list[Found]
+) -> None:
+    assert _found(template, RUBRIC_CALLS) == expected
