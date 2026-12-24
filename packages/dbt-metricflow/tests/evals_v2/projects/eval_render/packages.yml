@@ -1,0 +1,3 @@
+packages:
+  # Installed as dbt_packages/helper, as `dbt deps` would: tests run no `deps`.
+  - local: dbt_packages/helper

@@ -129,6 +129,19 @@ def test_quotes_and_parentheses_inside_strings_are_arguments() -> None:
 
 
 @pytest.mark.parametrize(
+    "template",
+    [
+        "{# was ref('orders', v=1) #} select * from {{ ref('orders', v=2) }}",
+        "select 'ref(\"orders\", v=1)' as note, * from {{ ref('orders', v=2) }}",
+        "{% raw %}ref('orders', v=1){% endraw %} {{ ref('orders', v=2) }}",
+        "{#- ref('orders', v=1) -#}\r\n{{ ref('orders', v=2) }}",
+    ],
+)
+def test_a_call_s_arguments_are_not_taken_from_text_or_a_comment_before_it(template: str) -> None:
+    assert _found(template, SQL_CALLS) == [("ref", ("orders",), {"v": 2})]
+
+
+@pytest.mark.parametrize(
     ("template", "expected"),
     [
         ("{# was ref('orders', v=1) #} {{ ref('orders') }}", [("ref", ("orders",), {})]),

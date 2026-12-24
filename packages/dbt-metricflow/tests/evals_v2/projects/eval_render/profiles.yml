@@ -1,0 +1,8 @@
+eval_render:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: eval_render.duckdb
+      schema: main
+      threads: 1

@@ -1,0 +1,14 @@
+name: 'eval_render'
+config-version: 2
+version: '0.1'
+profile: 'eval_render'
+model-paths: ["models"]
+macro-paths: ["macros"]
+docs-paths: ["docs"]
+
+vars:
+  mapping_var:
+    a: 1
+  list_var: [x, y]
+  quoted_number: "3"
+  question: Which of the orders is largest
