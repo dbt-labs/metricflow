@@ -32,7 +32,7 @@ knowledge:
         - name: id
       sources:
         - dataset: customers
-          on: customer_id = :id
+          "on": customer_id = :id
       attributes:
         - name: plan
           expr: customers.plan

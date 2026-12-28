@@ -102,6 +102,12 @@ def test_vendored_schema_matches_metricflow_sql() -> None:
 
 def test_parse_builds_bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     project = copy_project("shop", tmp_path, monkeypatch)
+    # Only this copy needs an unquoted entity source key. A boolean key in the shared
+    # project prevents dbt from reading its partial parse cache on the next invocation.
+    schema = project / "models" / "schema.yml"
+    text = schema.read_text()
+    assert '"on":' in text
+    schema.write_text(text.replace('"on":', "on:"))
 
     result = _parse(project)
 
