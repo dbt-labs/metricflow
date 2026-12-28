@@ -48,6 +48,7 @@ from tests.evals_v2.fake_wizard import (
     pids,
     requests,
     starts,
+    wait_for,
     write_fake_wizard,
 )
 
@@ -393,19 +394,39 @@ def test_close_stops_every_server(tmp_path: Path) -> None:
 
 
 @unix
-def test_close_waits_for_the_trials_still_running(tmp_path: Path) -> None:
-    wizard = answering(tmp_path, sleep=2)
+def test_close_waits_for_the_trials_still_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ready = tmp_path / "answer"
+    wizard = answering(tmp_path, answer_when=str(ready))
     servers = wizard.servers(tmp_path)
     with ThreadPoolExecutor(1) as pool:
         trial = pool.submit(servers.run, agent(), "q")
-        deadline = time.monotonic() + 10
-        while not any(r.get("method") == "session/prompt" for r in requests(tmp_path)):
-            assert time.monotonic() < deadline, "the trial never asked its question"
-            time.sleep(0.05)
+        wait_for(
+            lambda: any(r.get("method") == "session/prompt" for r in requests(tmp_path)),
+            "the trial never asked its question",
+        )
         (pid,) = pids(tmp_path)
-        servers.close()
-        assert not is_running(pid)
-        assert trial.result().end == Answered()
+        # Keep the trial active until close waits for it. A short timeout on that wait must
+        # still fail the test even though the fake can now answer right away.
+        (server,) = servers._pool.running.values()  # noqa: SLF001
+        stopped = server._stopped  # noqa: SLF001
+        wait = stopped.wait
+
+        def answer_then_wait(timeout: float | None = None) -> bool:
+            assert not trial.done()
+            assert timeout is None
+            ready.touch()
+            return wait()
+
+        monkeypatch.setattr(stopped, "wait", answer_then_wait)
+        try:
+            servers.close()
+            assert not is_running(pid)
+            assert trial.result().end == Answered()
+        finally:
+            # Don't strand the trial if close skipped the wait.
+            ready.touch()
 
 
 @unix

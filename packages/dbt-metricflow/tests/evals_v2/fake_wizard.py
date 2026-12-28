@@ -22,6 +22,7 @@ import shlex
 import stat
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -46,6 +47,8 @@ DEFAULTS: dict[str, Any] = {
     "refuse_jinja": False,
     # Seconds to wait before answering a prompt.
     "sleep": 0,
+    # Withhold the answer until the test creates this file.
+    "answer_when": None,
     # Lines to print before answering a prompt.
     "updates": [],
     # The prompt's `_meta` turn, always. Else the turn answers by the question (see `answer_for`).
@@ -126,6 +129,14 @@ def is_running(pid: int) -> bool:
     except PermissionError:
         return True
     return True
+
+
+def wait_for(condition: Callable[[], bool], message: str) -> None:
+    """Wait for the other process to reach its side of the prompt exchange."""
+    deadline = time.monotonic() + 10
+    while not condition():
+        assert time.monotonic() < deadline, message
+        time.sleep(0.05)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -225,6 +236,8 @@ def _serve() -> None:
                 }
             )
         elif method == "session/prompt":
+            if config["answer_when"]:
+                wait_for(Path(config["answer_when"]).exists, "the test never released the answer")
             time.sleep(config["sleep"])
             session = request["params"]["sessionId"]
             if config["turn"] is not None:
