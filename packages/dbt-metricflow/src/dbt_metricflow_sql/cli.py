@@ -222,9 +222,11 @@ def _parser() -> argparse.ArgumentParser:
         help="run the project's evals on dbt platform, as they are in this checkout",
         description=(
             "Runs the project's eval files, as they are in this checkout, on dbt platform, and"
-            " prints the run's page. The agents query the dbt environment linked to the"
-            " environment (`dbtsl config environments link`). Needs a personal access token or dbt"
-            " OAuth token with write access to that dbt environment's project."
+            " prints the run's page. dbt platform's own agent queries the environment, signed in as"
+            " whoever starts the run. The run belongs to the dbt environment linked to it"
+            " (`dbtsl config environments link`). Needs a service token, personal access token or"
+            " dbt OAuth token with write access to that dbt environment's project and permission to"
+            " run agents."
         ),
     )
     remote.add_argument(
