@@ -38,7 +38,7 @@ from metricflow_sql.compiler.catalog.protocols import ColumnLike
 from metricflow_sql.compiler.catalog.semantic import SemanticCatalog
 from metricflow_sql.compiler.guard import Denied, Guard
 from metricflow_sql.compiler.rules.constellation_permissions import apply_constellation_permissions
-from metricflow_sql.compiler.rules.dialect_rewrites import rewrite_for_dialect
+from metricflow_sql.compiler.rules.dialect_rewrites import rewrite_for_dialect, use_standard_nulls
 from metricflow_sql.compiler.rules.expand_constellations import ExpandConstellationsRule
 from metricflow_sql.compiler.rules.expand_datasets import ExpandDatasetsRule
 from metricflow_sql.compiler.rules.expand_fill import expand_fills
@@ -135,9 +135,9 @@ PLANNER_RULES: Sequence[OptimizerFn] = (
     post_validate,
 )
 
-# Rules that read the plan's types, so run once it's typed. A plan for another engine isn't typed,
-# so a rule finds no types there and should leave it.
-OPTIMIZER_RULES: Sequence[OptimizerFn] = (rewrite_for_dialect,)
+# Rules that run on the finished plan, once it's typed, e.g. to read its types. A plan for another
+# engine isn't typed, so a rule that reads types finds none there and should leave it.
+OPTIMIZER_RULES: Sequence[OptimizerFn] = (rewrite_for_dialect, use_standard_nulls)
 
 
 # The rules that expand a query ExpandDatasetsRule writes over semantic tables, e.g. an entity's
