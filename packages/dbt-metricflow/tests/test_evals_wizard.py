@@ -10,6 +10,7 @@ import os
 import sys
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -353,7 +354,7 @@ def fake_wizard(
     tmp_path: Path,
     updates: str = ANSWERED_UPDATES,
     turn: str = ANSWERED_TURN,
-    sleep: int = 0,
+    before_initialize: str = "",
     fail_session: str | None = None,
     after_prompt: str = "",
     before_prompt: str = "",
@@ -361,9 +362,9 @@ def fake_wizard(
 ) -> wizard.Wizard:
     """
     A fake `dbt-wizard acp`. It records each start and its arguments, and each request it gets,
-    answers `initialize` and `session/new` (numbering sessions `t1`, `t2`, ...), or fails the
-    latter with `fail_session`, then runs `before_prompt` and answers each prompt after `sleep`
-    seconds, with `updates` (lines it prints first) and `turn` (the prompt's `_meta` turn), and runs
+    runs `before_initialize` and answers `initialize` and `session/new` (numbering sessions `t1`,
+    `t2`, ...), or fails the latter with `fail_session`, then runs `before_prompt` and answers each
+    prompt with `updates` (lines it prints first) and `turn` (the prompt's `_meta` turn), and runs
     `after_prompt`. It speaks Wizard's ACP extensions `extensions`.
     """
     session_reply = (
@@ -382,13 +383,13 @@ while IFS= read -r line; do
   id=$(printf '%s\\n' "$line" | sed -n 's/^{{[^{{]*"id":\\([0-9]*\\).*/\\1/p')
   case "$line" in
     *'"method":"initialize"'*)
+      {before_initialize}
       echo '{{"jsonrpc":"2.0","id":'$id',"result":{{"protocolVersion":1,"agentInfo":{{"version":"0.1.1-beta.174"}},"_meta":{{"dbt.wizard/ext":{extensions}}}}}}}' ;;
     *'"method":"session/new"'*)
       sessions=$((sessions + 1))
       echo {session_reply} ;;
     *'"method":"session/prompt"'*)
       {before_prompt}
-      sleep {sleep}
       cat <<'UPDATES'
 {updates}
 UPDATES
@@ -418,6 +419,13 @@ def running(pid: int) -> bool:
     except ProcessLookupError:
         return False
     return True
+
+
+def wait_until(condition: Callable[[], bool], reason: str) -> None:
+    deadline = time.monotonic() + 10
+    while not condition():
+        assert time.monotonic() < deadline, reason
+        time.sleep(0.02)
 
 
 def requests(tmp_path: Path) -> list[dict[str, Any]]:
@@ -478,14 +486,33 @@ def test_a_run_that_takes_too_long_is_stopped(tmp_path: Path) -> None:
     A trial that takes too long is stopped: dbt cancels its turn and stops waiting for it, and
     retires its Wizard, so the next trial starts another.
     """
-    with acp.Servers({"base": fake_wizard(tmp_path, sleep=30)}, tmp_path) as servers:
+    # The first Wizard records the cancellation. On EOF it closes stdout but still
+    # needs its process group killed, without costing the next trial its deadline.
+    stall = """
+      if [ ! -f "$DBT_WIZARD_HOME/child" ]; then
+        sleep 30 >/dev/null &
+        echo $! > "$DBT_WIZARD_HOME/child"
+        cat >> "$DBT_WIZARD_HOME/requests"
+        exec 1>&-
+        wait
+      fi
+    """
+    with acp.Servers({"base": fake_wizard(tmp_path, before_prompt=stall)}, tmp_path) as servers:
         run = servers.run(agent(timeout=2.0), "q")
         assert run.end == AgentError("didn't answer within its timeout of 2s")
         assert run.duration < acp.SHUTDOWN_GRACE + 2
-        servers.run(agent(timeout=2.0), "q")
+        child = int((tmp_path / "home" / "child").read_text())
+        assert running(child)
+
+        replacement = servers.run(agent(timeout=2.0), "q")
+        assert replacement.end == Answered()
+        assert replacement.answer == "42"
+        cancels = [r["params"] for r in requests(tmp_path) if r["method"] == "session/cancel"]
+        assert cancels == [{"sessionId": "t1"}]
         # The first Wizard stopped once its trial was done, and with it what the turn left running.
         first, _ = pids(tmp_path)
         assert not running(first)
+        wait_until(lambda: not running(child), "the timed-out turn's child survived")
     assert starts(tmp_path) == 2
 
 
@@ -537,10 +564,10 @@ def test_a_wizard_that_exited_is_started_again(tmp_path: Path) -> None:
         {"base": fake_wizard(tmp_path, updates="", after_prompt="exit 0")}, tmp_path
     ) as servers:
         assert servers.run(agent(), "q").end == Answered()
-        deadline = time.monotonic() + 10
-        while not all(server.exited() for server in servers._running.values()):  # noqa: SLF001
-            assert time.monotonic() < deadline, "Wizard didn't exit"
-            time.sleep(0.02)
+        wait_until(
+            lambda: all(server.exited() for server in servers._running.values()),  # noqa: SLF001
+            "Wizard didn't exit",
+        )
         assert servers.run(agent(), "q").end == Answered()
     assert starts(tmp_path) == 2
 
@@ -611,23 +638,21 @@ def test_closed_servers_start_no_wizard(tmp_path: Path) -> None:
     Once the run is stopped, as with Ctrl-C, its servers stop, and none starts again: a trial
     still waiting for Wizard ends, and so does one that would start another.
     """
-    slow = fake_wizard(tmp_path)
-    script = slow.binary.read_text().replace(
-        '*\'"method":"initialize"\'*)\n', '*\'"method":"initialize"\'*)\n      sleep 1\n'
-    )
-    slow.binary.write_text(script)
-    servers = acp.Servers({"base": slow}, tmp_path)
-    runs: list[acp.AgentRun] = []
-    trial = threading.Thread(target=lambda: runs.append(servers.run(agent(), "q")))
-    trial.start()
-    time.sleep(0.3)
-    servers.close()
+    # Hold the initialize reply until closing the server closes its stdin.
+    slow = fake_wizard(tmp_path, before_initialize="cat >/dev/null")
+    with acp.Servers({"base": slow}, tmp_path) as servers:
+        runs: list[acp.AgentRun] = []
+        trial = threading.Thread(target=lambda: runs.append(servers.run(agent(), "q")))
+        trial.start()
+        wait_until((tmp_path / "home" / "requests").exists, "Wizard got no request")
+        assert trial.is_alive()
     trial.join(10)
     assert not trial.is_alive()
     (run,) = runs
     assert isinstance(run.end, InfraError), run.end
     assert isinstance(servers.run(agent(), "q").end, InfraError)
     assert starts(tmp_path) == 1
+    assert [request["method"] for request in requests(tmp_path)] == ["initialize"]
 
 
 @posix
