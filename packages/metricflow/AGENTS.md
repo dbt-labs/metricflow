@@ -36,7 +36,7 @@ Names of datasets, entities, constellations, fields, and references to them foll
 
 ### Dialect-specific SQL
 
-Fix dialect bugs in sqlglot, not here: if a warehouse rejects the SQL sqlglot generates, or reads it differently, fix sqlglot's generator for that dialect. Only SQL that is correct but slow in one warehouse is rewritten here, in `compiler/rules/dialect_rewrites.py`, e.g. BigQuery's `IS NOT DISTINCT FROM` in a join, which it doesn't hash.
+Fix dialect bugs in sqlglot, not here: if a warehouse rejects the SQL sqlglot generates, or reads it differently, fix sqlglot's generator for that dialect. Rewrites here, in `compiler/rules/dialect_rewrites.py`, are the exception: SQL that is correct but slow in one warehouse, e.g. BigQuery's `IS NOT DISTINCT FROM` in a join, which it doesn't hash; or a difference too nuanced to be worth the complexity in sqlglot, e.g. ClickHouse's NULLs in outer joins.
 
 ### Comments
 

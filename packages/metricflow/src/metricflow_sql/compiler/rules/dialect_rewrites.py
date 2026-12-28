@@ -3,9 +3,10 @@ Rewrites a plan as its output dialect's warehouse needs, e.g. so it runs faster 
 
 This is a last resort. A rewrite belongs here only when it can't go into sqlglot: SQL that is
 valid in the dialect but performs badly in its warehouse, e.g. BigQuery's IS NOT DISTINCT FROM in
-a join, which it doesn't hash. If the dialect needs different SQL to mean the same thing, or
-rejects the SQL sqlglot generates, that's a transpilation bug: fix it in sqlglot's generator for
-the dialect instead.
+a join, which it doesn't hash, or a difference too nuanced to be worth the complexity in sqlglot,
+e.g. ClickHouse's NULLs in outer joins. If the dialect needs different SQL to mean the same thing,
+or rejects the SQL sqlglot generates, that's usually a transpilation bug: fix it in sqlglot's
+generator for the dialect instead.
 
 Only the output dialect's rewrites run. The plan is typed by then, so a rewrite can read its
 operands' types.
@@ -15,6 +16,7 @@ from __future__ import annotations
 
 from sqlglot import exp
 from sqlglot.dialects.bigquery import BigQuery
+from sqlglot.dialects.clickhouse import ClickHouse
 
 from metricflow_sql.utils.sql import NodeRule, NodeRules
 
@@ -71,7 +73,30 @@ def _is_never_nan(column: exp.Column) -> bool:
     )
 
 
+def _use_standard_nulls(query: exp.Expr) -> exp.Expr:
+    """
+    Sets ClickHouse to read an outer join's unmatched values and a rollup's keys as NULL, as the
+    plan expects, rather than as their types' defaults, e.g. `1970-01-01`, `0` or `''`.
+
+    ClickHouse 26.6 and earlier can return wrong rows with `group_by_use_nulls`, when grouping sets
+    read a table joined twice.
+    """
+    # Only the statement itself, inside any parentheses around it: its subqueries inherit them.
+    parent = query.parent
+    while isinstance(parent, exp.Subquery):
+        parent = parent.parent
+    if parent is None:
+        for name in ("join_use_nulls", "group_by_use_nulls"):
+            query.append("settings", exp.EQ(this=exp.var(name), expression=exp.Literal.number(1)))
+    return query
+
+
 # Only rewrites that can't go into sqlglot; see the module's docstring.
 rewrite_for_dialect = NodeRules(
     NodeRule(nodes=(exp.NullSafeEQ,), apply=_expand_null_safe_join, dialects=(BigQuery,)),
+    NodeRule(
+        nodes=(exp.Select, exp.Union, exp.Intersect, exp.Except),
+        apply=_use_standard_nulls,
+        dialects=(ClickHouse,),
+    ),
 )
