@@ -76,7 +76,8 @@ def _is_never_nan(column: exp.Column) -> bool:
 def _use_standard_nulls(query: exp.Expr) -> exp.Expr:
     """
     Sets ClickHouse to read an outer join's unmatched values and a rollup's keys as NULL, as the
-    plan expects, rather than as their types' defaults, e.g. `1970-01-01`, `0` or `''`.
+    plan expects, rather than as their types' defaults, e.g. `1970-01-01`, `0` or `''`; and an
+    aggregate over no rows, e.g. a filtered metric's, as NULL rather than `0` or `nan`.
 
     ClickHouse 26.6 and earlier can return wrong rows with `group_by_use_nulls`, when grouping sets
     read a table joined twice.
@@ -86,7 +87,7 @@ def _use_standard_nulls(query: exp.Expr) -> exp.Expr:
     while isinstance(parent, exp.Subquery):
         parent = parent.parent
     if parent is None:
-        for name in ("join_use_nulls", "group_by_use_nulls"):
+        for name in ("join_use_nulls", "group_by_use_nulls", "aggregate_functions_null_for_empty"):
             query.append("settings", exp.EQ(this=exp.var(name), expression=exp.Literal.number(1)))
     return query
 
