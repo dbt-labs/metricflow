@@ -6,6 +6,7 @@ from typing import Mapping
 
 import pytest
 from _pytest.fixtures import FixtureRequest
+from metricflow_semantics.errors.error_classes import UnableToSatisfyQueryError
 from metricflow_semantics.filters.time_constraint import TimeRangeConstraint
 from metricflow_semantics.query.query_parser import MetricFlowQueryParser
 from metricflow_semantics.specs.column_assoc import ColumnAssociationResolver
@@ -646,3 +647,49 @@ def test_cumulative_metric_with_metric_definition_filter(
 # - Query 2 metrics with different default_grains using metric_time (no grain specified)
 # - If default grain is WEEK, query with a higher grain (check that we still get correct values)
 # - Query cumulative metric with sub-daily grain
+
+
+@pytest.mark.parametrize(
+    "filter_expression",
+    (
+        "{{ TimeDimension('metric_time', 'day') }} >= '2020-01-01'",
+        "{{ Dimension('metric_time') }} >= '2020-01-01'",
+    ),
+)
+def test_all_time_cumulative_metric_query_filter_requires_metric_time(
+    query_parser: MetricFlowQueryParser,
+    filter_expression: str,
+) -> None:
+    """A query filter on metric_time requires metric_time in the group-by for an all-time cumulative metric."""
+    with pytest.raises(UnableToSatisfyQueryError):
+        query_parser.parse_and_validate_query(
+            metric_names=("revenue_all_time",),
+            where_constraint_strs=(filter_expression,),
+        )
+
+
+def test_all_time_cumulative_metric_level_filter_requires_metric_time(query_parser: MetricFlowQueryParser) -> None:
+    """A metric-level filter on metric_time has the same group-by requirement as a query-level filter."""
+    with pytest.raises(UnableToSatisfyQueryError):
+        query_parser.parse_and_validate_query(metric_names=("revenue_all_time_with_metric_time_filter",))
+
+
+def test_derived_metric_with_all_time_cumulative_input_checks_metric_time_filter(
+    query_parser: MetricFlowQueryParser,
+) -> None:
+    """A cumulative input nested under a derived metric must still be validated against query filters."""
+    with pytest.raises(UnableToSatisfyQueryError):
+        query_parser.parse_and_validate_query(
+            metric_names=("revenue_all_time_derived",),
+            where_constraint_strs=("{{ TimeDimension('metric_time', 'day') }} >= '2020-01-01'",),
+        )
+
+
+def test_all_time_cumulative_metric_ignores_same_named_time_dimension_on_other_entity(
+    query_parser: MetricFlowQueryParser,
+) -> None:
+    """A filter on another entity's ds must not be mistaken for the cumulative metric's aggregation time."""
+    query_parser.parse_and_validate_query(
+        metric_names=("revenue_all_time",),
+        where_constraint_strs=("{{ Dimension('listing__ds') }} >= '2020-01-01'",),
+    )

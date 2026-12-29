@@ -150,6 +150,26 @@ metric:
       period_agg: last
 ---
 metric:
+  name: "revenue_all_time_with_metric_time_filter"
+  description: "All-time cumulative revenue with a metric-level metric_time filter."
+  type: cumulative
+  filter: "{{ Dimension('metric_time') }} >= '2020-01-01'"
+  type_params:
+    measure: txn_revenue
+    cumulative_type_params:
+      period_agg: last
+---
+metric:
+  name: "revenue_all_time_derived"
+  description: "Derived metric wrapping an all-time cumulative metric."
+  type: derived
+  type_params:
+    expr: all_time_revenue
+    metrics:
+      - name: revenue_all_time
+        alias: all_time_revenue
+---
+metric:
   name: "every_two_days_bookers"
   description: "every_two_days_bookers"
   type: cumulative
