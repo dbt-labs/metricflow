@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import typing
-from typing import List, Sequence
+from typing import List, Sequence, Set, Tuple
 
 from metricflow_semantics.model.linkable_element_property import GroupByItemProperty
 from metricflow_semantics.model.semantic_manifest_lookup import SemanticManifestLookup
@@ -24,10 +24,9 @@ from metricflow_semantics.toolkit.collections.ordered_set import OrderedSet
 from typing_extensions import override
 
 from metricflow_semantic_interfaces.enum_extension import assert_values_exhausted
+from metricflow_semantic_interfaces.naming.keywords import METRIC_TIME_ELEMENT_NAME
 from metricflow_semantic_interfaces.protocols import Metric, WhereFilterIntersection
-from metricflow_semantic_interfaces.references import (
-    MetricReference,
-)
+from metricflow_semantic_interfaces.references import EntityReference, MetricReference
 from metricflow_semantic_interfaces.type_enums import MetricType
 
 if typing.TYPE_CHECKING:
@@ -67,32 +66,80 @@ class MetricTimeQueryValidationRule(PostResolutionQueryValidationRule):
         ] = self._manifest_lookup.metric_lookup.get_aggregation_time_dimension_specs(metric_reference)
         return len(valid_agg_time_dimensions.intersection(self._resolve_group_by_item_result.group_by_item_specs)) > 0
 
+    def _filter_references_metric_accumulation_time(
+        self,
+        metric_reference: MetricReference,
+        metric: Metric,
+    ) -> bool:
+        """Return whether a query-level or metric-level filter references this metric's accumulation time.
+
+        Match both the entity path and element name so a same-named time dimension on an unrelated entity does not
+        trigger validation. Both Dimension(...) and TimeDimension(...) calls are included because either can appear
+        in a filter template.
+        """
+        accumulation_time_references: Set[Tuple[Tuple[EntityReference, ...], str]] = {
+            ((), METRIC_TIME_ELEMENT_NAME)
+        }
+        accumulation_time_references.update(
+            (spec.entity_links, spec.element_name)
+            for spec in self._manifest_lookup.metric_lookup.get_aggregation_time_dimension_specs(metric_reference)
+        )
+
+        filter_intersections = [self._resolver_input_for_query.filter_input.where_filter_intersection]
+        if metric.filter is not None:
+            filter_intersections.append(metric.filter)
+
+        custom_granularity_names = tuple(self._manifest_lookup.custom_granularities.keys())
+        for filter_intersection in filter_intersections:
+            for _, parameter_sets in filter_intersection.filter_expression_parameter_sets(
+                custom_granularity_names=custom_granularity_names
+            ):
+                for call_parameter_set in parameter_sets.time_dimension_call_parameter_sets:
+                    if (
+                        call_parameter_set.entity_path,
+                        call_parameter_set.time_dimension_reference.element_name,
+                    ) in accumulation_time_references:
+                        return True
+
+                for call_parameter_set in parameter_sets.dimension_call_parameter_sets:
+                    if (
+                        call_parameter_set.entity_path,
+                        call_parameter_set.dimension_reference.element_name,
+                    ) in accumulation_time_references:
+                        return True
+
+        return False
+
     def _validate_cumulative_metric(
         self,
         metric_reference: MetricReference,
         metric: Metric,
         resolution_path: MetricFlowQueryResolutionPath,
     ) -> Sequence[MetricFlowQueryResolutionIssue]:
-        # A cumulative metric with a window or grain-to-date specified requires a `metric-time` or the aggregation time
-        # dimension for the metric.
-        if (
-            metric.type_params is not None
-            and metric.type_params.cumulative_type_params is not None
-            and (
-                metric.type_params.cumulative_type_params.window is not None
-                or metric.type_params.cumulative_type_params.grain_to_date is not None
-            )
-        ):
-            if self._query_includes_metric_time or self._query_includes_agg_time_dimension_of_metric(metric_reference):
-                return ()
+        cumulative_type_params = metric.type_params.cumulative_type_params if metric.type_params is not None else None
+        has_window_or_grain_to_date = cumulative_type_params is not None and (
+            cumulative_type_params.window is not None or cumulative_type_params.grain_to_date is not None
+        )
 
-            return (
-                CumulativeMetricRequiresMetricTimeIssue.from_parameters(
-                    metric_reference=metric_reference,
-                    query_resolution_path=resolution_path,
-                ),
-            )
-        return ()
+        # All-time cumulative metrics normally do not need a time dimension in the group-by. A filter on their
+        # accumulation time changes that: without the time dimension, the running totals can be summed across time.
+        filter_references_accumulation_time = self._filter_references_metric_accumulation_time(
+            metric_reference=metric_reference,
+            metric=metric,
+        )
+
+        if not has_window_or_grain_to_date and not filter_references_accumulation_time:
+            return ()
+
+        if self._query_includes_metric_time or self._query_includes_agg_time_dimension_of_metric(metric_reference):
+            return ()
+
+        return (
+            CumulativeMetricRequiresMetricTimeIssue.from_parameters(
+                metric_reference=metric_reference,
+                query_resolution_path=resolution_path,
+            ),
+        )
 
     def _validate_derived_metric(
         self,
@@ -165,6 +212,8 @@ class MetricTimeQueryValidationRule(PostResolutionQueryValidationRule):
         where_filter_intersection: WhereFilterIntersection,
         resolution_path: MetricFlowQueryResolutionPath,
     ) -> MetricFlowQueryResolutionIssueSet:
+        # Cumulative metric filter validation runs at each cumulative metric node in the resolution DAG. This covers
+        # cumulative metrics nested under derived metrics as well as filters defined directly on a metric.
         return MetricFlowQueryResolutionIssueSet.empty_instance()
 
     @override

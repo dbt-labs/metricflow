@@ -23,9 +23,8 @@ class CumulativeMetricRequiresMetricTimeIssue(MetricFlowQueryResolutionIssue):
     @override
     def ui_description(self, associated_input: MetricFlowQueryResolverInput) -> str:
         return (
-            f"The query includes a cumulative metric {repr(self.metric_reference.element_name)} that does not "
-            f"accumulate over all-time, but the group-by items do not include {repr(METRIC_TIME_ELEMENT_NAME)} "
-            "or the metric's agg_time_dimension."
+            f"The query includes a cumulative metric {repr(self.metric_reference.element_name)}, but the group-by "
+            f"items do not include {repr(METRIC_TIME_ELEMENT_NAME)} or the metric's agg_time_dimension."
         )
 
     @override
