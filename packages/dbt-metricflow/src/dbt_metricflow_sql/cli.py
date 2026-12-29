@@ -15,7 +15,9 @@
 - `dbtsl eval-platform [--env NAME] [--eval NAME...] [--wait]`: runs the project's eval files, as
   they are in the checkout, on dbt platform, through the Semantic Layer's MetricFlow server, on the
   dbt environment linked to the environment, and prints the run's page; with `--wait`, also its
-  results. The account and token are found as `dbtsl config` finds them.
+  results. The account and token are found as `dbtsl config` finds them. The run records what
+  started it, `ci` when the `CI` variable is set and `person` otherwise, the checkout's commit, and
+  the pull request `--pull-request` links to.
 - `dbtsl config profiles|logins|mappings|grants|environments|status`: sets up the dbt Cloud
   account's Semantic Layer for the project to publish to (see `dbt_metricflow_sql.sl_config`).
 
@@ -39,6 +41,8 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -253,6 +257,20 @@ def _parser() -> argparse.ArgumentParser:
         "--env",
         metavar="NAME",
         help="the environment to run the evals on (default: the one the project publishes to)",
+    )
+    remote.add_argument(
+        "--trigger",
+        choices=("person", "ci", "schedule"),
+        help="what started the run (default: ci when the CI variable is set, else person)",
+    )
+    remote.add_argument(
+        "--commit",
+        metavar="SHA",
+        type=_commit_sha,
+        help="the commit the run is for (default: the checkout's)",
+    )
+    remote.add_argument(
+        "--pull-request", metavar="URL", type=_https_link, help="the pull request the run is for"
     )
     remote.add_argument("--account-host", metavar="HOST", help="default: dbt_cloud.yml's")
     remote.add_argument("--account-id", metavar="ID", help="default: dbt_cloud.yml's")
@@ -533,6 +551,24 @@ def _positive_int(value: str) -> int:
     return int(value)
 
 
+def _commit_sha(value: str) -> str:
+    sha = value.lower()
+    if not 7 <= len(sha) <= 64 or not all(c in "0123456789abcdef" for c in sha):
+        raise argparse.ArgumentTypeError("expected a git commit SHA: 7 to 64 hex characters")
+    return sha
+
+
+def _https_link(value: str) -> str:
+    if (
+        not value.startswith("https://")
+        or value == "https://"
+        or len(value) > 2048
+        or any(c.isspace() for c in value)
+    ):
+        raise argparse.ArgumentTypeError("expected an https:// link of at most 2048 characters")
+    return value
+
+
 def _eval_platform(args: argparse.Namespace) -> int:
     parsed = _parse(args.dbt_args, quiet=True)
     if parsed is None:
@@ -562,6 +598,11 @@ def _eval_platform(args: argparse.Namespace) -> int:
             account.semantic_layer_headers,
             evals,
             args.eval_names,
+            {
+                "trigger": args.trigger or ("ci" if os.environ.get("CI") else "person"),
+                "commit": args.commit or _commit(config.project_root),
+                "pull_request": args.pull_request,
+            },
         )
         print(f"Started eval run {_printable(run.run_id)}: {_printable(', '.join(run.evals))}")
         print(
@@ -589,6 +630,20 @@ def _eval_platform(args: argparse.Namespace) -> int:
     except MetricFlowError as error:
         print(f"MetricFlow: {_printable(str(error))}", file=sys.stderr)
         return 1
+
+
+def _commit(directory: str) -> str | None:
+    """The commit checked out in `directory`, or None outside a git checkout."""
+    try:
+        found = subprocess.run(
+            ["git", "-C", directory, "rev-parse", "HEAD"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        return None
+    return found.stdout.strip() if found.returncode == 0 else None
 
 
 def _wait_for_run(

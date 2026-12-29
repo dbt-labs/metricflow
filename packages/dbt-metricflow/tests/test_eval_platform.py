@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +39,7 @@ ACCOUNT = ("--account-id", "42")
 @pytest.fixture
 def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.delenv(plugin.PROJECT_ID_ENV, raising=False)
+    monkeypatch.delenv("CI", raising=False)
     monkeypatch.setenv(plugin.PUBLISH_TOKEN_ENV, TOKEN)
     monkeypatch.setattr(plugin, "DBT_CLOUD_CONFIG", tmp_path / "no-dbt-cloud" / "dbt_cloud.yml")
     monkeypatch.setattr(cli, "_POLL_SECONDS", 0)
@@ -90,7 +93,7 @@ def test_sends_the_checkouts_eval_files_as_one_and_prints_the_runs_page(
     assert code == 0
     [request] = requests
     assert request["method"] == "POST"
-    assert request["path"] == f"{RUNS}&eval=order_counts&eval=revenue"
+    assert request["path"] == f"{RUNS}&eval=order_counts&eval=revenue&trigger=person"
     assert request["headers"]["Authorization"] == f"Bearer {TOKEN}"
     sent = request["body"]
     assert set(sent) == {"agents", "evals"}
@@ -99,6 +102,73 @@ def test_sends_the_checkouts_eval_files_as_one_and_prints_the_runs_page(
     assert {"order_counts", "revenue"} <= {item["name"] for item in sent["evals"]}
     assert out.splitlines()[0] == "Started eval run 0123456789ab: order_counts, revenue"
     assert out.splitlines()[1].endswith("/context-layer/42/evals/runs/0123456789ab")
+
+
+def test_the_run_records_what_started_it(
+    capsys: pytest.CaptureFixture[str], project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    subprocess.run(["git", "init", "-q", str(project)], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(project),
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "c",
+        ],
+        check=True,
+    )
+    head = subprocess.run(
+        ["git", "-C", str(project), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    monkeypatch.setenv("CI", "true")
+    pr = "https://github.com/acme/analytics/pull/42"
+
+    _, _, _, [request] = _run(capsys, project, [STARTED], "--env", "prod", "--pull-request", pr)
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(request["path"]).query)
+    assert (query["trigger"], query["commit"], query["pull_request"]) == (["ci"], [head], [pr])
+
+    _, _, _, [request] = _run(
+        capsys, project, [STARTED], "--env", "prod", "--trigger", "schedule", "--commit", "abc1234"
+    )
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(request["path"]).query)
+    assert (query["trigger"], query["commit"]) == (["schedule"], ["abc1234"])
+    assert "pull_request" not in query
+
+
+@pytest.mark.parametrize(
+    ("flag", "value"),
+    [
+        ("--commit", "zzz"),
+        ("--commit", "abc12"),
+        ("--pull-request", "not-a-url"),
+        ("--pull-request", "http://github.com/a/b/pull/1"),
+        ("--pull-request", "https://"),
+        ("--pull-request", "https://github.com/a b"),
+    ],
+)
+def test_a_bad_commit_or_pull_request_is_refused_before_anything_is_sent(
+    capsys: pytest.CaptureFixture[str], project: Path, flag: str, value: str
+) -> None:
+    with pytest.raises(SystemExit) as exit_:
+        _run(capsys, project, [], "--env", "prod", flag, value)
+    assert exit_.value.code == 2
+    assert f"argument {flag}" in capsys.readouterr().err
+
+
+def test_an_upper_case_commit_is_sent_in_lower_case(
+    capsys: pytest.CaptureFixture[str], project: Path
+) -> None:
+    _, _, _, [request] = _run(capsys, project, [STARTED], "--env", "prod", "--commit", "ABC1234")
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(request["path"]).query)
+    assert query["commit"] == ["abc1234"]
 
 
 def test_an_edited_eval_file_is_sent_as_it_is_now(
@@ -237,7 +307,7 @@ def test_the_account_and_token_come_from_dbt_cloud_yml(
 
     assert code == 0
     [request] = requests
-    assert request["path"] == RUNS
+    assert request["path"] == f"{RUNS}&trigger=person"
     assert request["headers"]["Authorization"] == f"Bearer file_{TOKEN}"
 
 
@@ -286,7 +356,7 @@ def test_the_environment_defaults_to_the_one_the_project_publishes_to(
     code, _, _, [request] = _run(capsys, project, [STARTED])
 
     assert code == 0
-    assert request["path"] == "/api/v1/evals/runs?environment=main"
+    assert request["path"] == "/api/v1/evals/runs?environment=main&trigger=person"
 
 
 def test_without_an_environment_nothing_is_sent(
@@ -307,7 +377,7 @@ def test_a_bad_project_id_fails_neither_eval_platform_nor_config(
     code, _, _, [request] = _run(capsys, project, [STARTED], "--env", "prod")
 
     assert code == 0
-    assert request["path"] == RUNS
+    assert request["path"] == f"{RUNS}&trigger=person"
     url = "https://ab123.us1.dbt.com"
     config = cli._load_project_config(_dbt_args(project, url))  # noqa: SLF001
     assert plugin.dbt_cloud_account(config, url, "42").account_id == 42

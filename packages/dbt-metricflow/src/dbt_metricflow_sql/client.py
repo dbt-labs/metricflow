@@ -159,14 +159,20 @@ def start_eval_run(
     headers: Mapping[str, str],
     evals: Mapping[str, Any],
     eval_names: Sequence[str] = (),
+    started_from: Mapping[str, str | None] | None = None,
 ) -> EvalRun:
     """
     Starts a run of `evals`, an eval file in dbt v2's layout, on dbt platform: only `eval_names`, if
     given. The MetricFlow server at `url` takes the account from the token and runs the evals on
-    the dbt environment linked to `environment`.
+    the dbt environment linked to `environment`. `started_from` is what the run records about what
+    started it: `trigger`, `commit` and `pull_request`, each left out when None.
     """
     query = urllib.parse.urlencode(
-        [("environment", environment), *(("eval", n) for n in eval_names)]
+        [
+            ("environment", environment),
+            *(("eval", n) for n in eval_names),
+            *((k, v) for k, v in (started_from or {}).items() if v is not None),
+        ]
     )
     response = _request(
         url,
