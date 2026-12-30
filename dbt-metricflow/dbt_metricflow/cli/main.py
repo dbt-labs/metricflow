@@ -345,15 +345,15 @@ def metrics(cfg: CLIConfiguration, show_all_dimensions: bool = False, search: Op
 @list_command_group.command()
 @click.option(
     "--metrics",
+    required=True,
     type=click_custom.SequenceParamType(min_length=1),
-    default="",
     help="List dimensions by given metrics (intersection). Ex. --metrics bookings,messages",
 )
 @pass_config
 @exception_handler
 @log_call(module_name=__name__, telemetry_reporter=_telemetry_reporter)
 def dimensions(cfg: CLIConfiguration, metrics: List[str]) -> None:
-    """List all unique dimensions."""
+    """List the dimensions common to the given metrics."""
     if not cfg.is_setup:
         cfg.setup()
     spinner = Halo(
@@ -374,15 +374,15 @@ def dimensions(cfg: CLIConfiguration, metrics: List[str]) -> None:
 @list_command_group.command()
 @click.option(
     "--metrics",
+    required=True,
     type=click_custom.SequenceParamType(min_length=1),
-    default="",
     help="List entities by given metrics (intersection). Ex. --metrics bookings,messages",
 )
 @pass_config
 @exception_handler
 @log_call(module_name=__name__, telemetry_reporter=_telemetry_reporter)
 def entities(cfg: CLIConfiguration, metrics: List[str]) -> None:
-    """List all unique entities."""
+    """List the entities common to the given metrics."""
     if not cfg.is_setup:
         cfg.setup()
     spinner = Halo(

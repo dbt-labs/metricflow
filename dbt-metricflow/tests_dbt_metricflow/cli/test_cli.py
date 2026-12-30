@@ -61,6 +61,22 @@ def test_list_dimensions(  # noqa: D103
     )
 
 
+def test_list_dimensions_requires_metrics(cli_runner: IsolatedCliCommandRunner) -> None:
+    result = cli_runner.run_command(
+        command_enum=IsolatedCliCommandEnum.MF_DIMENSIONS,
+        command_args=[],
+    )
+    assert result.exit_code != 0
+    assert "Missing option '--metrics'" in result.output
+
+def test_list_entities_requires_metrics(cli_runner: IsolatedCliCommandRunner) -> None:
+    result = cli_runner.run_command(
+        command_enum=IsolatedCliCommandEnum.MF_ENTITIES,
+        command_args=[],
+    )
+    assert result.exit_code != 0
+    assert "Missing option '--metrics'" in result.output
+
 def test_list_metrics(  # noqa: D103
     request: FixtureRequest,
     cli_test_configuration: MetricFlowTestConfiguration,
