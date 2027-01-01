@@ -1,0 +1,6 @@
+kind: Fixes
+body: Fix a ratio of one metric with different filters always returning 1 when the inputs have no alias
+time: 2027-01-01T20:21:47.188941Z
+custom:
+    Author: MohamedElGourany
+    Issue: "2189"

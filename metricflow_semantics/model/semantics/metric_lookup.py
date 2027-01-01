@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from functools import cached_property
-from typing import Dict, Final, Iterable, Sequence
+from typing import Dict, Final, Iterable, Optional, Sequence
 
 from metricflow_semantics.errors.error_classes import (
     DuplicateMetricError,
@@ -28,7 +28,7 @@ from metricflow_semantics.toolkit.collections.ordered_set import FrozenOrderedSe
 from metricflow_semantics.toolkit.mf_logging.lazy_formattable import LazyFormat
 
 from metricflow_semantic_interfaces.enum_extension import assert_values_exhausted
-from metricflow_semantic_interfaces.naming.keywords import METRIC_TIME_ELEMENT_NAME
+from metricflow_semantic_interfaces.naming.keywords import DUNDER, METRIC_TIME_ELEMENT_NAME
 from metricflow_semantic_interfaces.protocols import MetricInput
 from metricflow_semantic_interfaces.protocols.metric import Metric, MetricType
 from metricflow_semantic_interfaces.protocols.semantic_manifest import SemanticManifest
@@ -166,6 +166,30 @@ class MetricLookup:
         if metric is None:
             raise MetricNotFoundError(LazyFormat("The given metric is not known", metric_reference=metric_reference))
         return metric
+
+    @staticmethod
+    def get_input_metric_alias(metric: Metric, input_metric: MetricInput) -> Optional[str]:
+        """Return the alias for the column that contains the values of an input metric.
+
+        The inputs of a ratio can be the same metric with different filters, e.g. paid revenue / revenue. Without an
+        alias in the definition, both inputs would be read from the same column, and the ratio would always be 1. In that
+        case, this returns a generated alias for the numerator. The dunder prevents a conflict with other names.
+        """
+        if metric.type is not MetricType.RATIO:
+            return input_metric.alias
+
+        numerator = metric.type_params.numerator
+        denominator = metric.type_params.denominator
+        if (
+            numerator is not None
+            and denominator is not None
+            and input_metric == numerator
+            and numerator != denominator
+            and numerator.post_aggregation_reference == denominator.post_aggregation_reference
+        ):
+            return f"{metric.name}{DUNDER}numerator"
+
+        return input_metric.alias
 
     @staticmethod
     def metric_inputs(metric: Metric, include_conversion_metric_input: bool) -> Sequence[MetricInput]:

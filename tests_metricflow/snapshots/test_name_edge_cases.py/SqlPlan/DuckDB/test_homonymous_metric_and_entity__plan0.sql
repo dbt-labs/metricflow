@@ -83,16 +83,22 @@ FROM (
               , subq_0.homonymous_metric_and_entity
               , subq_0.booking__homonymous_metric_and_entity
               , subq_0.homonymous_metric_and_dimension
+              , subq_0.is_instant
               , subq_0.booking__homonymous_metric_and_dimension
+              , subq_0.booking__is_instant
               , subq_0.homonymous_metric_and_entity__homonymous_metric_and_dimension
+              , subq_0.homonymous_metric_and_entity__is_instant
               , subq_0.__homonymous_metric_and_dimension
               , subq_0.__homonymous_metric_and_entity
+              , subq_0.__total_booking_value
             FROM (
               -- Read Elements From Semantic Model 'bookings_source'
               SELECT
                 bookings_source_src_32000.booking_value AS __homonymous_metric_and_dimension
                 , bookings_source_src_32000.booking_value AS __homonymous_metric_and_entity
+                , bookings_source_src_32000.booking_value AS __total_booking_value
                 , 'dummy_dimension_value' AS homonymous_metric_and_dimension
+                , bookings_source_src_32000.is_instant
                 , DATE_TRUNC('day', bookings_source_src_32000.ds) AS ds__day
                 , DATE_TRUNC('week', bookings_source_src_32000.ds) AS ds__week
                 , DATE_TRUNC('month', bookings_source_src_32000.ds) AS ds__month
@@ -105,6 +111,7 @@ FROM (
                 , EXTRACT(isodow FROM bookings_source_src_32000.ds) AS ds__extract_dow
                 , EXTRACT(doy FROM bookings_source_src_32000.ds) AS ds__extract_doy
                 , 'dummy_dimension_value' AS booking__homonymous_metric_and_dimension
+                , bookings_source_src_32000.is_instant AS booking__is_instant
                 , DATE_TRUNC('day', bookings_source_src_32000.ds) AS booking__ds__day
                 , DATE_TRUNC('week', bookings_source_src_32000.ds) AS booking__ds__week
                 , DATE_TRUNC('month', bookings_source_src_32000.ds) AS booking__ds__month
@@ -117,6 +124,7 @@ FROM (
                 , EXTRACT(isodow FROM bookings_source_src_32000.ds) AS booking__ds__extract_dow
                 , EXTRACT(doy FROM bookings_source_src_32000.ds) AS booking__ds__extract_doy
                 , 'dummy_dimension_value' AS homonymous_metric_and_entity__homonymous_metric_and_dimension
+                , bookings_source_src_32000.is_instant AS homonymous_metric_and_entity__is_instant
                 , DATE_TRUNC('day', bookings_source_src_32000.ds) AS homonymous_metric_and_entity__ds__day
                 , DATE_TRUNC('week', bookings_source_src_32000.ds) AS homonymous_metric_and_entity__ds__week
                 , DATE_TRUNC('month', bookings_source_src_32000.ds) AS homonymous_metric_and_entity__ds__month

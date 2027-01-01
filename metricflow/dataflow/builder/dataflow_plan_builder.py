@@ -1633,7 +1633,7 @@ class DataflowPlanBuilder:
             spec = MetricSpec.create(
                 element_name=input_metric.name,
                 where_filter_specs=where_filter_specs,
-                alias=input_metric.alias,
+                alias=self._metric_lookup.get_input_metric_alias(metric, input_metric),
                 offset_window=(
                     TimeWindow(
                         count=input_metric.offset_window.count,
