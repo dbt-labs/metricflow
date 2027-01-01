@@ -628,10 +628,15 @@ class DataflowNodeToSqlSubqueryVisitor(DataflowPlanNodeVisitor[SqlDataSet]):
                     numerator is not None and denominator is not None
                 ), "Missing numerator or denominator for ratio metric, this should have been caught in validation!"
                 numerator_column_name = self._column_association_resolver.resolve_spec(
-                    MetricSpec.from_reference(numerator.post_aggregation_reference)
+                    MetricSpec.create(
+                        element_name=numerator.name, alias=self._metric_lookup.get_input_metric_alias(metric, numerator)
+                    )
                 ).column_name
                 denominator_column_name = self._column_association_resolver.resolve_spec(
-                    MetricSpec.from_reference(denominator.post_aggregation_reference)
+                    MetricSpec.create(
+                        element_name=denominator.name,
+                        alias=self._metric_lookup.get_input_metric_alias(metric, denominator),
+                    )
                 ).column_name
 
                 metric_expr = SqlRatioComputationExpression.create(

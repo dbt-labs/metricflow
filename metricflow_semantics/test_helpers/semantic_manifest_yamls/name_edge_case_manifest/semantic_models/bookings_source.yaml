@@ -23,6 +23,8 @@ semantic_model:
     - name: homonymous_metric_and_dimension
       expr: "'dummy_dimension_value'"
       type: categorical
+    - name: is_instant
+      type: categorical
     - name: ds
       type: time
       type_params:

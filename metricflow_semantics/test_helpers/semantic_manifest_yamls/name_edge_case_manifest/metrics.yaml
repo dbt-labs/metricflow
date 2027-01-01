@@ -14,3 +14,33 @@ metric:
   type: simple
   type_params:
     measure: booking_value
+---
+metric:
+  name: total_booking_value
+  description: Used as both inputs of a ratio.
+  type: simple
+  type_params:
+    measure: booking_value
+---
+metric:
+  name: instant_booking_value_share
+  description: |
+    Used to test a ratio where both inputs are the same metric with different filters, and neither has an alias.
+  type: ratio
+  type_params:
+    numerator:
+      name: total_booking_value
+      filter: "{{ Dimension('booking__is_instant') }}"
+    denominator:
+      name: total_booking_value
+---
+metric:
+  name: non_instant_booking_value_share
+  description: Used to test a query for two ratios of the same metric with different filters.
+  type: ratio
+  type_params:
+    numerator:
+      name: total_booking_value
+      filter: "NOT {{ Dimension('booking__is_instant') }}"
+    denominator:
+      name: total_booking_value
