@@ -1,0 +1,131 @@
+# ClickHouse runs FILTER as its -If combinator, which computes an aggregate's arguments on every row.
+
+filtered_aggregates_guard_their_computed_arguments:
+  input: |-
+    SELECT
+      SUM(intDiv(a, b)) FILTER (WHERE b <> 0) AS total,
+      COUNT(DISTINCT intDiv(a, b)) FILTER (WHERE b <> 0) AS different,
+      argMax(a, intDiv(a, b)) FILTER (WHERE b <> 0) AS latest,
+      uniqExact([a, b]) FILTER (WHERE b <> 0) AS pairs,
+      groupConcat(',', 1)(concat(a, b)) FILTER (WHERE b <> 0) AS listed
+    FROM (SELECT arrayJoin([1, 2]) AS a, arrayJoin([0, 1]) AS b) AS t
+
+  output: |-
+    SELECT
+      SUM(
+        CASE
+          WHEN "t"."b" <> 0
+          THEN intDiv("t"."a", "t"."b")
+          ELSE defaultValueOfTypeName(toTypeName(intDiv("t"."a", "t"."b")))
+        END
+      ) FILTER(WHERE
+        "t"."b" <> 0) AS "total",
+      COUNT(
+        DISTINCT CASE
+          WHEN "t"."b" <> 0
+          THEN intDiv("t"."a", "t"."b")
+          ELSE defaultValueOfTypeName(toTypeName(intDiv("t"."a", "t"."b")))
+        END
+      ) FILTER(WHERE
+        "t"."b" <> 0) AS "different",
+      argMax(
+        "t"."a",
+        CASE
+          WHEN "t"."b" <> 0
+          THEN intDiv("t"."a", "t"."b")
+          ELSE defaultValueOfTypeName(toTypeName(intDiv("t"."a", "t"."b")))
+        END
+      ) FILTER(WHERE
+        "t"."b" <> 0) AS "latest",
+      uniqExact(
+        CASE
+          WHEN "t"."b" <> 0
+          THEN ["t"."a", "t"."b"]
+          ELSE defaultValueOfTypeName(toTypeName(["t"."a", "t"."b"]))
+        END
+      ) FILTER(WHERE
+        "t"."b" <> 0) AS "pairs",
+      groupConcat(',', 1)(CASE
+        WHEN "t"."b" <> 0
+        THEN CONCAT("t"."a", "t"."b")
+        ELSE defaultValueOfTypeName(toTypeName(CONCAT("t"."a", "t"."b")))
+      END) FILTER(WHERE
+        "t"."b" <> 0) AS "listed"
+    FROM (
+      SELECT
+        arrayJoin([1, 2]) AS "a",
+        arrayJoin([0, 1]) AS "b"
+    ) AS "t"
+    SETTINGS join_use_nulls = 1, group_by_use_nulls = 1, aggregate_functions_null_for_empty = 1
+filtered_aggregates_leave_the_rest_unguarded:
+  input: |-
+    SELECT
+      SUM(a) FILTER (WHERE b <> 0) AS column_argument,
+      SUM(1) FILTER (WHERE b <> 0) AS constant_argument,
+      SUM(SUM(a + 1)) FILTER (WHERE b <> 0) OVER () AS window_over_aggregate,
+      SUM((SELECT 1)) FILTER (WHERE b <> 0) AS subquery_argument,
+      SUM(a + 1) FILTER (WHERE b = (SELECT 1)) AS subquery_condition,
+      quantileExact((SELECT 0.5))(a) FILTER (WHERE b <> 0) AS parameter
+    FROM (SELECT arrayJoin([1, 2]) AS a, arrayJoin([0, 1]) AS b) AS t
+    GROUP BY a, b
+  output: |-
+    SELECT
+      "aggregated"."column_argument" AS "column_argument",
+      "aggregated"."constant_argument" AS "constant_argument",
+      SUM("aggregated"."_agg_2") FILTER(WHERE
+        "aggregated"."b" <> 0) OVER () AS "window_over_aggregate",
+      "aggregated"."subquery_argument" AS "subquery_argument",
+      "aggregated"."subquery_condition" AS "subquery_condition",
+      "aggregated"."parameter" AS "parameter"
+    FROM (
+      SELECT
+        SUM("t"."a") FILTER(WHERE
+          "t"."b" <> 0) AS "column_argument",
+        SUM(1) FILTER(WHERE
+          "t"."b" <> 0) AS "constant_argument",
+        SUM("t"."a" + 1) AS "_agg_2",
+        "t"."b" AS "b",
+        SUM((
+          SELECT
+            1 AS "1"
+        )) FILTER(WHERE
+          "t"."b" <> 0) AS "subquery_argument",
+        SUM("t"."a" + 1) FILTER(WHERE
+          "t"."b" = (
+            SELECT
+              1 AS "1"
+          )) AS "subquery_condition",
+        quantileExact((
+          SELECT
+            0.5 AS "0.5"
+        ))("t"."a") FILTER(WHERE
+          "t"."b" <> 0) AS "parameter"
+      FROM (
+        SELECT
+          arrayJoin([1, 2]) AS "a",
+          arrayJoin([0, 1]) AS "b"
+      ) AS "t"
+      GROUP BY
+        "t"."a",
+        "t"."b"
+    ) AS "aggregated"
+    SETTINGS join_use_nulls = 1, group_by_use_nulls = 1, aggregate_functions_null_for_empty = 1
+
+filtered_aggregates_leave_expanding_functions_unguarded:
+  input: |-
+    SELECT
+      uniqExact(untuple(tuple(a, b))) FILTER (WHERE b <> 0) AS expanded,
+      SUM(arrayJoin([a, b])) FILTER (WHERE b <> 0) AS unfolded
+    FROM (SELECT arrayJoin([1, 2]) AS a, arrayJoin([0, 1]) AS b) AS t
+  output: |-
+    SELECT
+      uniqExact(untuple(tuple("t"."a", "t"."b"))) FILTER(WHERE
+        "t"."b" <> 0) AS "expanded",
+      SUM(arrayJoin(["t"."a", "t"."b"])) FILTER(WHERE
+        "t"."b" <> 0) AS "unfolded"
+    FROM (
+      SELECT
+        arrayJoin([1, 2]) AS "a",
+        arrayJoin([0, 1]) AS "b"
+    ) AS "t"
+    SETTINGS join_use_nulls = 1, group_by_use_nulls = 1, aggregate_functions_null_for_empty = 1

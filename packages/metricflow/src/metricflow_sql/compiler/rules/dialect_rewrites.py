@@ -14,6 +14,8 @@ operands' types.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+
 from sqlglot import exp
 from sqlglot.dialects.bigquery import BigQuery
 from sqlglot.dialects.clickhouse import ClickHouse
@@ -92,6 +94,81 @@ def _use_standard_nulls(query: exp.Expr) -> exp.Expr:
     return query
 
 
+def _guard_filtered_arguments(filtered: exp.Expr) -> exp.Expr:
+    """
+    Keeps a filtered aggregate's computed arguments off the rows its FILTER drops:
+
+        SUM(intDiv(a, b)) FILTER (WHERE b <> 0)
+        =>
+        SUM(if(b <> 0, intDiv(a, b), defaultValueOfTypeName(toTypeName(intDiv(a, b))))) FILTER (WHERE b <> 0)
+
+    ClickHouse runs FILTER as its -If combinator, which computes the arguments on every row, so one
+    that raises on a dropped row, e.g. a division by zero, fails the query. CASE without the FILTER
+    isn't enough: ClickHouse rewrites it into that same combinator.
+
+    The other branch is a default of the argument's own type, not NULL: the type of an argument is
+    often unknown here, and ClickHouse has no NULL for an array. The aggregate never reads it.
+    Skipping the branch relies on ClickHouse's short circuit evaluation, on by default.
+
+    Unguarded: aggregate parameters, which must stay constant; an argument that reads no column,
+    is an untuple, or has an aggregate, a subquery or arrayJoin in it; and any argument under a
+    condition with a subquery.
+    """
+    assert isinstance(filtered, exp.Filter)
+    condition = filtered.expression.this
+    # The walk visits the condition's copies too, so each level of subqueries would double it.
+    if condition.find(exp.Query):
+        return filtered
+    aggregate = filtered.this
+    while isinstance(aggregate, (exp.IgnoreNulls, exp.RespectNulls)):
+        aggregate = aggregate.this
+    # Collected first: replacing while walking would revisit the new nodes.
+    for argument in list(_aggregate_arguments(aggregate)):
+        # A column can't raise, and a constant raises with or without a guard.
+        if isinstance(argument, (exp.Column, exp.Lambda)) or not argument.find(exp.Column):
+            continue
+        # A window's inner aggregate has run already, and a guard can't go inside it. A
+        # subquery may have to stay constant, and would be copied at every level.
+        if argument.find(exp.AggFunc, exp.Query):
+            continue
+        # arrayJoin runs whatever the condition says, and untuple expands into several arguments,
+        # which toTypeName can't take.
+        if argument.find(exp.Explode) or (
+            isinstance(argument, exp.Anonymous) and argument.name == "untuple"
+        ):
+            continue
+        type_name = exp.Anonymous(this="toTypeName", expressions=[argument.copy()])
+        guarded = exp.Case(
+            ifs=[exp.If(this=condition.copy(), true=argument.copy())],
+            default=exp.Anonymous(this="defaultValueOfTypeName", expressions=[type_name]),
+        )
+        guarded.type = argument.type
+        argument.replace(guarded)
+    return filtered
+
+
+def _aggregate_arguments(node: exp.Expr) -> Iterator[exp.Expr]:
+    """
+    Yields the expressions an aggregate reads from each row, looking through DISTINCT, ORDER BY,
+    LIMIT and the like, and leaving out its parameters.
+    """
+    wrappers = (exp.Distinct, exp.IgnoreNulls, exp.Limit, exp.Order, exp.Ordered, exp.RespectNulls)
+    for child in node.iter_expressions():
+        if isinstance(child, wrappers):
+            yield from _aggregate_arguments(child)
+        elif not _is_parameter(child):
+            yield child
+
+
+def _is_parameter(argument: exp.Expr) -> bool:
+    """Whether the argument is a parameter, e.g. the 0.9 of quantile(0.9)(x)."""
+    if isinstance(argument.parent, (exp.ParameterizedAgg, exp.CombinedParameterizedAgg)):
+        return argument.arg_key == "expressions"
+    if isinstance(argument.parent, exp.Limit):
+        return argument.arg_key == "expression"
+    return argument.arg_key in ("quantile", "separator")
+
+
 # Only rewrites that can't go into sqlglot; see the module's docstring.
 rewrite_for_dialect = NodeRules(
     NodeRule(nodes=(exp.NullSafeEQ,), apply=_expand_null_safe_join, dialects=(BigQuery,)),
@@ -100,4 +177,5 @@ rewrite_for_dialect = NodeRules(
         apply=_use_standard_nulls,
         dialects=(ClickHouse,),
     ),
+    NodeRule(nodes=(exp.Filter,), apply=_guard_filtered_arguments, dialects=(ClickHouse,)),
 )
